@@ -1,8 +1,8 @@
 import { AppError, dateMs, monthCheck } from "./crm.js";
-import { all, applicableStaff, configuredPeople, one, readJson, round, run, staffRevision, staffRevisionSQL, statement, visibleAdjustment, visibleBatch } from "./finance.js";
+import { all, applicableStaff, configuredPeople, ensurePresetStaff, one, readJson, round, run, staffRevision, staffRevisionSQL, statement, visibleAdjustment, visibleBatch } from "./finance.js";
 import { orderScope } from "./order-scope.js";
 import { batchList, collectCarryRefunds } from "./settlements.js";
-import { UNASSIGNED, categories, checkRules, checkSources, ensureMonths, exceptionGroups, lease, monthWindow, processMonth, queueOrders, scanMonth } from "./preview-store.js";
+import { UNASSIGNED, categories, checkRules, checkSources, ensureMonths, exceptionGroups, lease, monthWindow, processMonth, queueOrders, repriceStaff, scanMonth } from "./preview-store.js";
 
 const previewRow=(db,period)=>one(db,`SELECT m.*,(SELECT count(*) FROM preview_queue q WHERE q.period=m.period) AS remaining
   FROM preview_month m WHERE m.period=?`,period);
@@ -14,7 +14,7 @@ const info = row=>({
 const getSummary = row=>row?.summary?readJson(row.summary):null;
 const currentSummary = (row,rev)=>row?.staff_rev===rev ? getSummary(row) : null;
 const refreshInfo = (row,rev)=>row&&row.staff_rev!==rev&&row.phase==="ready" ? {...info(row),phase:"work",stale:true} : info(row);
-const staffedItem = applicableStaff("i.staff_id","p.order_date");
+const staffedItem = applicableStaff("i.staff_id");
 const itemSource = `FROM preview_item i JOIN preview_order p ON p.period=i.period AND p.order_id=i.order_id
   WHERE i.period=? AND ${staffedItem}`;
 const issueRows=`WITH issue_items AS (
@@ -66,6 +66,8 @@ function sameOffsets(a,b) {
 }
 
 async function summarize(crm,db,period,rev) {
+  const existing=await previewRow(db,period);
+  if (existing?.staff_rev!==rev) await repriceStaff(db,period);
   const [stats,originals,byStaff,issueCount]=await Promise.all([
     one(db,`SELECT count(DISTINCT i.order_id) AS source,count(DISTINCT CASE WHEN i.eligible=1 THEN i.order_id END) AS eligible
       ${itemSource}`,period),
@@ -84,7 +86,7 @@ async function summarize(crm,db,period,rev) {
     WHERE i.period=? AND i.eligible=1 AND ${staffedItem} ORDER BY i.staff_id,currency`,period);
   const currenciesPerStaff=new Map();
   for (const row of byStaff) currenciesPerStaff.set(row.staff_id,(currenciesPerStaff.get(row.staff_id)||0)+1);
-  const prior=getSummary(await previewRow(db,period))?.projected||[];
+  const prior=getSummary(existing)?.projected||[];
   const projected=period===UNASSIGNED?[]:await collectCarryRefunds(crm,db,period);
   const rows=[];
   for (const group of byStaff) {
@@ -110,8 +112,9 @@ async function summarize(crm,db,period,rev) {
 
 export async function advance(crm,db,period,unassignedFirst=false,orderQuery=null) {
   monthCheck(period);
-  const browse=orderQuery&&(await configuredPeople(db)).length?await orderScope(period,orderQuery):null;
   return lease(db,async()=>{
+    await ensurePresetStaff(crm,db);
+    const browse=orderQuery&&(await configuredPeople(db)).length?await orderScope(period,orderQuery):null;
     await ensureMonths(db,period);
     if (browse) await run(db,"INSERT OR IGNORE INTO preview_month(period) VALUES(?)",browse.id);
     const rev=await staffRevision(db);

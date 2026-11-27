@@ -309,7 +309,7 @@ test("automatic preview produces independent history, scoped issues, and immutab
   }
 });
 
-test("saved staff versions govern order pages, invoices, and shared settlement totals",async()=>{
+test("staff presets activate and edits immediately update current views",async()=>{
   const savedFetch=globalThis.fetch, realNow=Date.now, baseline=structuredClone(example);
   Date.now=()=>ms(11,27);
   globalThis.fetch=dummyFetch;
@@ -321,8 +321,8 @@ test("saved staff versions govern order pages, invoices, and shared settlement t
     assert.equal(response.status,200,JSON.stringify(data));
     return data;
   };
-  const staff=(staff_id,effective_from,reorder_rate=.1,other={})=>({staff_id,effective_from,starter_rate:.08,reorder_rate,signing_fee:150,
-    signing_fee_currency:"EUR",settlement_currency:"EUR",...other});
+  const staff=(staff_id,reorder_rate=.1)=>({staff_id,starter_rate:.08,reorder_rate,signing_fee:150,
+    signing_fee_currency:"EUR",settlement_currency:"EUR"});
   const orders="/api/finance/orders?period=2026-11";
   const tick=orders=>call("/api/finance/preview/advance",{period:"2026-11",orders});
   const drive=async orders=>{
@@ -334,7 +334,7 @@ test("saved staff versions govern order pages, invoices, and shared settlement t
     assert.fail("preview did not finish");
   };
   try {
-    example.sales_staff.push({_id:"seed",sales_agent:"Alex Kecha"});
+    example.sales_staff.push({_id:"seed",sales_agent:"New salesperson"},{_id:"preset-alex",sales_agent:"Kecha, Álex"});
     for (let i=1;i<=16;i++) {
       const id="case-"+String(i).padStart(2,"0");
       example.order.push(head(id,11,11,i===1?"partial":"paid",{created_time:ms(11,i),total_fcy:240}));
@@ -349,10 +349,16 @@ test("saved staff versions govern order pages, invoices, and shared settlement t
     const path="/api/finance/rules/staff";
     assert.equal((await call(path)).items.find(r=>r.staff_name==="Alex Kecha").configured,false);
     assert.equal((await call(orders)).total,0);
-    await call(path,staff("s","2026-01-01"));
+    await call(path,staff("s"));
     assert.deepEqual((await call("/api/finance/meta")).staff.map(r=>r.staff_id),["s"]);
     assert.equal((await call(orders)).pages,null);
     await drive({});
+    const activeAlex=(await call(path)).items.find(r=>r.staff_id==="preset-alex");
+    assert.equal(activeAlex.configured,true);
+    assert.equal(activeAlex.signing_fee,150);
+    assert.equal(activeAlex.reorder_rate,.08);
+    const roster=await call("/healthz?check=staff");
+    assert.ok(roster.staff.some(r=>r.name==="Alex Kecha"&&r.crm==="matched"&&r.configured));
     const p1=await call(orders),p2=await call(orders+"&page=2");
     assert.deepEqual([p1.total,p1.pages,p1.items.length,p2.items.length],[13,2,12,1]);
     const shared=p2.items[0];
@@ -371,7 +377,7 @@ test("saved staff versions govern order pages, invoices, and shared settlement t
     assert.equal((await call(orders+"&staff_id=seed")).total,0);
     const baseSummary=await call("/api/finance/overview?period=2026-11");
 
-    await call(path,staff("seed","2026-11-01",.2));
+    await call(path,staff("seed",.2));
     assert.equal((await call(orders)).total,16);
     assert.equal((await call(orders+"&staff_id=seed")).total,4);
     assert.deepEqual((await call("/api/finance/orders/case-01?invoices=0")).commissions.map(c=>c.staff_id).sort(),["s","seed"]);
@@ -382,15 +388,19 @@ test("saved staff versions govern order pages, invoices, and shared settlement t
     assert.deepEqual(summary.batches,settlements.items);
     assert.ok(!baseSummary.batches.some(r=>r.staff_id==="seed"));
     assert.ok(summary.batches.some(r=>r.staff_id==="seed"));
-    assert.equal((await req(path,staff("seed","2026-11-01",.3))).status,409);
-
-    await call(path,staff("seed","2026-11-10",.3,{effective_to:"2026-11-14"}));
-    assert.equal((await call(orders+"&staff_id=seed")).total,2,"expired latest version must not fall back");
-    assert.equal((await call("/api/finance/orders/case-01?invoices=0")).commissions.find(c=>c.staff_id==="seed").rate,.2);
+    const beforeEdit=settlements.items.find(r=>r.staff_id==="seed").payable_amount;
+    const [{rev:beforeRev}]=env.DB.prepare("SELECT max(id) AS rev FROM audit").bind().all().results;
+    const edited=await call(path,staff("seed",.3));
+    assert.ok(edited.revision>beforeRev);
+    assert.equal((await call(orders+"&staff_id=seed")).total,4);
+    assert.equal((await call("/api/finance/orders/case-01?invoices=0")).commissions.find(c=>c.staff_id==="seed").rate,.3);
     assert.equal((await call("/api/finance/orders/case-14?invoices=0")).commissions[0].rate,.3);
-    assert.equal((await req("/api/finance/orders/case-15")).status,404);
-    await call(path,{staff_id:"seed",effective_from:"2026-11-10",effective_to:"2026-11-13",end_version:true});
-    assert.equal((await call(orders+"&staff_id=seed")).total,1);
+    await drive({});
+    const afterEdit=(await call("/api/finance/settlements?period=2026-11")).items.find(r=>r.staff_id==="seed").payable_amount;
+    assert.equal(beforeEdit,63);
+    assert.equal(afterEdit,94.5);
+    assert.equal((await call(path,staff("seed",.3))).revision,edited.revision);
+    assert.equal((await call(path)).items.filter(r=>r.staff_id==="seed").length,1);
 
     await drive({q:"case-01"});
     const searched=await call("/api/finance/orders?period=2026-09&q=case-01");

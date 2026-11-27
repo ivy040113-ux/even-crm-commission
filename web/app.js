@@ -510,55 +510,36 @@ async function loadStaffRules() {
   const d=await api("/api/finance/rules/staff");
   state.staffDirectory=d.directory||[];
   state.staffRules=d.items;
-  const items=[...d.items].sort((a,b)=>a.staff_name.localeCompare(b.staff_name)||b.effective_from.localeCompare(a.effective_from));
-  const rows=items.map(r=>{
-    const later=r.configured?items.findLast(x=>x.configured&&x.staff_id===r.staff_id&&x.effective_from>r.effective_from):null;
-    const beforeLater=later?new Date(Date.parse(later.effective_from)-86400000).toISOString().slice(0,10):"";
-    const end=r.effective_to&&beforeLater?[r.effective_to,beforeLater].sort()[0]:r.effective_to||beforeLater;
-    const today=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
-    const status=!r.configured?"待确认":r.effective_from>today?"未生效":end&&end<today?"已失效":"已生效";
-    return `<tr><td class="strong">${esc(r.staff_name)}${!r.configured&&!r.crm_staff_name?'<div class="tiny">待绑定 CRM</div>':""}</td>
-      <td class="num">${(r.starter_rate*100).toFixed(2)}%</td><td class="num">${(r.reorder_rate*100).toFixed(2)}%</td>
-      <td class="num">${money(r.signing_fee,r.signing_fee_currency)}</td><td>${esc(r.settlement_currency)}</td>
-      <td>${r.configured?`${esc(r.effective_from)}<div class="tiny">${esc(end||"长期有效")}</div>`:"—"}</td>
-      <td><span class="tag ${r.configured?"":"warn"}">${status}</span></td>
-      <td><div class="row-actions">${r.configured
-        ?`<button class="btn btn-mini" data-action="edit-staff-rule" data-id="${esc(r.rule_id)}">新增版本</button>
-          <button class="btn btn-mini" data-action="end-staff-rule" data-id="${esc(r.rule_id)}">设失效日</button>`
-        :`<button class="btn btn-mini" data-action="edit-staff-rule" data-id="${esc(r.rule_id)}">确认费率</button>`}</div></td></tr>`;
-  }).join("");
+  const items=[...d.items].sort((a,b)=>Number(b.configured)-Number(a.configured)||a.staff_name.localeCompare(b.staff_name));
+  const rows=items.map(r=>`<tr><td class="strong">${esc(r.staff_name)}</td>
+    <td class="num">${(r.starter_rate*100).toFixed(2)}%</td><td class="num">${(r.reorder_rate*100).toFixed(2)}%</td>
+    <td class="num">${money(r.signing_fee,r.signing_fee_currency)}</td><td>${esc(r.settlement_currency)}</td>
+    <td><span class="tag ${r.configured?"ok":"warn"}">${r.configured?"已生效":"待绑定"}</span></td>
+    <td><button class="btn btn-mini" data-action="edit-staff-rule" data-id="${esc(r.rule_id)}">${r.configured?"编辑":"绑定 CRM"}</button></td></tr>`).join("");
   $("#staffRulesTable").innerHTML=`<thead><tr><th>销售</th><th class="num">首包比例</th><th class="num">Reorder 比例</th>
-    <th class="num">签约费</th><th>结算币种</th><th>生效 / 失效</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows||emptyRow(8)}</tbody>`;
+    <th class="num">签约费</th><th>结算币种</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows||emptyRow(7)}</tbody>`;
 }
 
-function openStaffRule(rule, ending = false) {
+function openStaffRule(rule) {
   const r=rule||{};
-  if (ending) {
-    openDrawer(`${r.staff_name} · 设失效日`,`<form id="staffRuleForm" data-ending="true" class="form-grid">
-      <input name="staff_id" type="hidden" value="${esc(r.staff_id)}"><input name="effective_from" type="hidden" value="${esc(r.effective_from)}">
-      <label>最后适用下单日<input name="effective_to" class="input" type="date" min="${esc(r.effective_from)}"
-        value="${esc(r.effective_to||"")}" required></label>
-      <div class="form-actions"><button class="btn btn-primary" type="submit">保存</button></div></form>`);
-    return;
-  }
-
-  const directory=state.staffDirectory||[];
-  const names=directory.map(p=>`<option value="${esc(p.staff_id)}" ${p.staff_id===r.staff_id?"selected":""}>${esc(p.name)}</option>`).join("");
+  const taken=new Set((state.staffRules||[]).filter(p=>p.configured).map(p=>p.staff_id));
+  const names=(state.staffDirectory||[]).filter(p=>!taken.has(p.staff_id)).map(p=>
+    `<option value="${esc(p.staff_id)}" ${p.staff_id===r.staff_id?"selected":""}>${esc(p.name)}</option>`).join("");
+  const staffField=r.configured
+    ? `<input name="staff_id" type="hidden" value="${esc(r.staff_id)}">`
+    : `<label class="span-2">CRM 销售<select name="staff_id" class="input" required><option value="">选择销售</option>${names}</select></label>
+       <input name="preset_name" type="hidden" value="${esc(r.preset_name||"")}">`;
   const currencies=selected=>["EUR","USD",selected].filter((c,i,values)=>c&&values.indexOf(c)===i)
     .map(c=>`<option ${c===selected?"selected":""}>${esc(c)}</option>`).join("");
-  const html=`<form id="staffRuleForm" class="form-grid">
-    <label>CRM 销售<select name="staff_id" class="input" required><option value="">选择销售</option>${names}</select></label>
-    <label>生效日期<input name="effective_from" class="input" type="date" required /></label>
+  const html=`<form id="staffRuleForm" class="form-grid">${staffField}
     <label>首包佣金比例（%）<input name="starter_rate" class="input" type="number" min="0" max="100" step="0.01" value="${rule?r.starter_rate*100:""}" required /></label>
     <label>Reorder 比例（%）<input name="reorder_rate" class="input" type="number" min="0" max="100" step="0.01" value="${rule?r.reorder_rate*100:""}" required /></label>
     <label>新店签约费<input name="signing_fee" class="input" type="number" min="0" step="0.01" value="${rule?r.signing_fee:""}" required /></label>
     <label>签约费币种<select name="signing_fee_currency" class="input">${currencies(r.signing_fee_currency||"EUR")}</select></label>
     <label>结算币种<select name="settlement_currency" class="input">${currencies(r.settlement_currency||"EUR")}</select></label>
-    <label>失效日期<input name="effective_to" class="input" type="date" /></label>
     <label class="span-2">备注<textarea name="note" class="input">${esc(r.note||"")}</textarea></label>
     <div class="form-actions span-2"><button class="btn btn-primary" type="submit">保存</button><button class="btn" type="button" data-action="close-drawer">取消</button></div></form>`;
-  const action=rule?(r.configured?"新增版本":"确认费率"):"新增费率";
-  openDrawer(rule?`${r.staff_name} · ${action}`:action,html);
+  openDrawer(rule?`${r.staff_name} · ${r.configured?"编辑费率":"绑定 CRM"}`:"新增费率",html);
 }
 
 async function syncStaff(force = false) {
@@ -570,12 +551,9 @@ async function syncStaff(force = false) {
 
 async function saveStaffRule(form) {
   const data=Object.fromEntries(new FormData(form).entries());
-  if (form.dataset.ending) data.end_version=true;
-  else {
-    data.starter_rate=Number(data.starter_rate)/100;
-    data.reorder_rate=Number(data.reorder_rate)/100;
-    data.signing_fee=Number(data.signing_fee);
-  }
+  data.starter_rate=Number(data.starter_rate)/100;
+  data.reorder_rate=Number(data.reorder_rate)/100;
+  data.signing_fee=Number(data.signing_fee);
   const button=form.querySelector('[type="submit"]');
   button.disabled=true;
   try {
@@ -629,8 +607,7 @@ document.addEventListener("click", event => {
     if (action === "exceptions-prev") { if(state.exceptionPage>1)state.exceptionPage--; return loadExceptions(); }
     if (action === "exceptions-next") { if(state.exceptionPage*state.exceptionSize<(state.exceptionTotal||0))state.exceptionPage++; return loadExceptions(); }
     if (action === "new-staff-rule") return openStaffRule();
-    if (action === "edit-staff-rule"||action === "end-staff-rule") return openStaffRule(
-      state.staffRules.find(r=>String(r.rule_id)===el.dataset.id),action==="end-staff-rule");
+    if (action === "edit-staff-rule") return openStaffRule(state.staffRules.find(r=>String(r.rule_id)===el.dataset.id));
   });
 });
 document.addEventListener("toggle",event=>{

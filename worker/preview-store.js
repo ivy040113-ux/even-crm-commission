@@ -1,5 +1,5 @@
-import { AppError, chinaDate, condition, dateMs, monthFilter, reference, references, relativeMonth } from "./crm.js";
-import { all, exchange, fxRows, hydrate, one, orderIndex, readJson, run, statement } from "./finance.js";
+import { AppError, chinaDate, chunks, condition, dateMs, monthFilter, reference, references, relativeMonth } from "./crm.js";
+import { all, applyStaffCommission, configuredStaff, exchange, fxRows, hydrate, one, orderIndex, readJson, run, statement } from "./finance.js";
 import { orderScopeFilters } from "./order-scope.js";
 
 export const UNASSIGNED = "unassigned";
@@ -35,6 +35,9 @@ const paid = value=>["paid","refunded","partially_refunded"].includes(String(val
 const excluded = value=>["test_order","after_sales_order"].includes(value);
 const placeholdersFor = rows=>JSON.stringify(rows);
 const readControl = (db,id)=>one(db,"SELECT value FROM preview_control WHERE id=?",id);
+const legacyRefund = `json_type(x.data,'$.refund_bases') IS NULL AND (
+  json_array_length(x.data,'$.refund_items')>0 OR json_extract(x.data,'$.refund_before_usd')>0
+  OR EXISTS(SELECT 1 FROM preview_link l WHERE l.period=x.period AND l.order_id=x.order_id AND l.kind='refund_details'))`;
 
 async function saveControl(db,id,value) {
   await run(db,"INSERT OR REPLACE INTO preview_control(id,value) VALUES(?,?)",id,JSON.stringify(value));
@@ -103,9 +106,8 @@ export async function checkRules(db) {
         rerun.push({period:UNASSIGNED,id:data.order_id},{period:data.resolution.slice(0,7),id:data.order_id});
       }
     } else if (row.entity_type==="staff" && data.staff_id && !data.staff_id.startsWith("manual:")) {
-      await queuePredicate(db,`WHERE p.period NOT LIKE 'orders%' AND p.order_date>=? AND EXISTS(SELECT 1 FROM preview_item x
-        WHERE x.period=p.period AND x.order_id=p.order_id AND x.staff_id IN (?,'') )`,
-        [Date.parse(data.effective_from+"T00:00:00+08:00"),data.staff_id]);
+      await queuePredicate(db,`WHERE p.period NOT LIKE 'orders%' AND EXISTS(SELECT 1 FROM preview_item x
+        WHERE x.period=p.period AND x.order_id=p.order_id AND x.staff_id=? AND (${legacyRefund}))`,[data.staff_id]);
     } else if (["staff","sku"].includes(row.entity_type)) await queuePredicate(db);
   }
   await queue(db,rerun);
@@ -265,6 +267,28 @@ function converted(row,quotes) {
   const fee=exchange(quotes,row.signing_fee_currency||target,target,row.signing_fee_due);
   return {...row,settlement_product:product.amount,settlement_amount:Math.round((product.amount+fee.amount)*100)/100,
     exchange_snapshot:[product.quote,fee.quote].filter(Boolean)};
+}
+
+export async function repriceStaff(db,period) {
+  const [rules,fx]=await Promise.all([configuredStaff(db),fxRows(db,period)]);
+  if (!rules.size) return;
+  const quotes=new Map(fx.map(q=>[q.currency,q]));
+  const records=await all(db,`SELECT x.data FROM preview_item x WHERE x.period=?
+    AND x.staff_id IN(SELECT value FROM json_each(?)) AND NOT coalesce((${legacyRefund}),0)`,
+    period,JSON.stringify([...rules.keys()]));
+  const updated=[];
+  for (const {data} of records) {
+    const {settlement_amount,settlement_product,exchange_snapshot,missing_fx,...entry}=readJson(data);
+    const rule=rules.get(entry.staff_id);
+    const row=converted(applyStaffCommission({...entry,staff_name:rule.staff_name},rule),quotes);
+    if (JSON.stringify(row)!==data) updated.push(row);
+  }
+  for (const group of chunks(updated,350)) {
+    await db.batch(chunks(group,25).map(part=>statement(db,`UPDATE preview_item AS i
+      SET data=j.value,eligible=json_extract(j.value,'$.eligible')
+      FROM json_each(?) j WHERE i.period=? AND i.order_id=json_extract(j.value,'$.order_id')
+       AND i.staff_id=json_extract(j.value,'$.staff_id')`,JSON.stringify(part),period)));
+  }
 }
 
 function derive(period,result,quotes) {
