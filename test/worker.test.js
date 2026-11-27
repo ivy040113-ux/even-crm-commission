@@ -412,3 +412,39 @@ test("staff presets activate and edits immediately update current views",async()
     globalThis.fetch=savedFetch;
   }
 });
+
+test("the verified CRM alias activates Eraz A on an already initialized site",async()=>{
+  const savedFetch=globalThis.fetch, baseline=structuredClone(example);
+  globalThis.fetch=dummyFetch;
+  const DB=sqlite();
+  DB.prepare("INSERT INTO preview_control(id,value) VALUES('staff-presets-immediate','true')").bind().run();
+  const env={DB,CRM_CLIENT_ID:"only-test-id",CRM_CLIENT_SECRET:"only-test-secret",CRM_NAMESPACE:"staff_alias_test"};
+  const call=async(path,body)=>{
+    const res=await worker.fetch(new Request("https://unit.invalid"+path,{
+      method:body?"POST":"GET",body:body?JSON.stringify(body):undefined,headers:{"oai-authenticated-user-id":"owner"},
+    }),env);
+    const result=await res.json();
+    assert.equal(res.status,200,JSON.stringify(result));
+    return result;
+  };
+  try {
+    example.sales_staff.push({_id:"real-eraz-id",sales_agent:"user417928"},{_id:"other-id",sales_agent:"user4179280"});
+    example.order_details.find(r=>r._id==="l-current").sales_consultant={_id:"real-eraz-id"};
+    const advance=()=>call("/api/finance/preview/advance",{period:"2026-11"});
+    await advance();
+    const meta=await call("/api/finance/meta");
+    assert.deepEqual(meta.staff,[{staff_id:"real-eraz-id",name:"Eraz A"}]);
+    const order=await call("/api/finance/orders/current?invoices=0");
+    assert.deepEqual(order.commissions.map(c=>[c.staff_name,c.rate,c.signing_fee,c.settlement_currency]),[["Eraz A",.05,0,"USD"]]);
+    const rules=await call("/api/finance/rules/staff");
+    const eraz=rules.items.find(r=>r.staff_id==="real-eraz-id");
+    assert.equal(eraz.starter_rate,.05);
+    assert.equal(eraz.crm_staff_name,"user417928");
+    assert.equal(eraz.configured,true);
+    await advance();
+    assert.equal((await call("/api/finance/meta")).revision,meta.revision);
+  } finally {
+    Object.assign(example,baseline);
+    globalThis.fetch=savedFetch;
+  }
+});

@@ -61,7 +61,13 @@ function skuRows(overrides) {
   return [...map.values()];
 }
 
-const matchingStaff = (staff,name)=>staff.filter(r=>nameKey(r.name)===nameKey(name));
+function matchingStaff(staff,name) {
+  const alias=seeds.staffAliases[name];
+  if (alias) {
+    return staff.filter(r=>r.staff_id.toLowerCase()===alias||nameKey(r.name)===alias);
+  }
+  return staff.filter(r=>nameKey(r.name)===nameKey(name));
+}
 
 function presetRules(staff) {
   return seeds.staff.map(([staff_name,starter_rate,reorder_rate,signing_fee,settlement_currency,note])=>{
@@ -110,26 +116,39 @@ export async function presetCoverage(crm,db) {
 
 export async function ensurePresetStaff(crm,db) {
   const key="staff-presets-immediate";
-  if (await one(db,"SELECT 1 AS done FROM preview_control WHERE id=?",key)) return;
+  const aliasKey="staff-aliases:"+JSON.stringify(seeds.staffAliases);
+  const [seeded,aliasesApplied]=await Promise.all([key,aliasKey].map(id=>
+    one(db,"SELECT 1 AS done FROM preview_control WHERE id=?",id)));
+  if (seeded&&aliasesApplied) return;
   const [staff,configured]=await Promise.all([crmStaff(crm),configuredStaff(db)]);
-  const legacy=[...configured.values()].filter(r=>r.rule_id!==r.staff_id);
+  const legacy=seeded?[]:[...configured.values()].filter(r=>r.rule_id!==r.staff_id);
   const commands=legacy.flatMap(({rule_id,configured,effective_from,effective_to,...rule})=>[
     statement(db,"INSERT OR IGNORE INTO rule(kind,id,data) VALUES('staff',?,?)",rule.staff_id,JSON.stringify(rule)),
     statement(db,`INSERT INTO audit(entity_type,entity_id,action,actor,detail,created_at)
       SELECT 'staff',?,'save','system:staff-presets',?,? WHERE changes()>0`,rule.staff_id,JSON.stringify(rule),Date.now()),
   ]);
-  commands.push(...presetRules(staff).filter(r=>r.staff_id&&!configured.has(r.staff_id)).flatMap(rule=>[
-    statement(db,`INSERT OR IGNORE INTO rule(kind,id,data) SELECT 'staff',?,?
-      WHERE NOT EXISTS(SELECT 1 FROM rule WHERE kind='staff' AND json_extract(data,'$.staff_id')=?)
-      AND NOT EXISTS(SELECT 1 FROM rule WHERE kind='staff' AND json_extract(data,'$.preset_name')=?)`,
-      rule.staff_id,JSON.stringify(rule),rule.staff_id,rule.preset_name),
-    statement(db,`INSERT INTO audit(entity_type,entity_id,action,actor,detail,created_at)
-      SELECT 'staff',?,'save','system:staff-presets',?,? WHERE changes()>0`,rule.staff_id,JSON.stringify(rule),Date.now()),
-  ]));
+  for (const rule of presetRules(staff)) {
+    const alias=Object.hasOwn(seeds.staffAliases,rule.preset_name);
+    if (!rule.staff_id||(seeded&&!alias)||(!alias&&configured.has(rule.staff_id))) continue;
+    commands.push(
+      statement(db,`INSERT INTO rule(kind,id,data) SELECT 'staff',?,? WHERE NOT EXISTS(
+        SELECT 1 FROM rule WHERE kind='staff' AND json_extract(data,'$.preset_name')=?
+          AND json_extract(data,'$.staff_id')<>?)
+        ON CONFLICT(kind,id) DO UPDATE SET data=json_set(rule.data,'$.staff_name',?,'$.preset_name',?)
+        WHERE ?=1 AND coalesce(json_extract(rule.data,'$.preset_name'),?)=?
+          AND (json_extract(rule.data,'$.staff_name') IS NOT ? OR json_extract(rule.data,'$.preset_name') IS NOT ?)`,
+        rule.staff_id,JSON.stringify(rule),rule.preset_name,rule.staff_id,rule.staff_name,rule.preset_name,
+        Number(alias),rule.preset_name,rule.preset_name,rule.staff_name,rule.preset_name),
+      statement(db,`INSERT INTO audit(entity_type,entity_id,action,actor,detail,created_at)
+        SELECT 'staff',id,'save','system:staff-presets',data,? FROM rule
+        WHERE kind='staff' AND id=? AND changes()>0`,Date.now(),rule.staff_id),
+    );
+  }
   commands.push(
     statement(db,`UPDATE preview_month SET staff_rev=-1 WHERE period NOT LIKE 'orders%'
       AND NOT EXISTS(SELECT 1 FROM preview_control WHERE id=?)`,key),
     statement(db,"INSERT OR IGNORE INTO preview_control(id,value) VALUES(?,'true')",key),
+    statement(db,"INSERT OR IGNORE INTO preview_control(id,value) VALUES(?,'true')",aliasKey),
   );
   await db.batch(commands);
 }
@@ -303,7 +322,7 @@ export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[
       const base=items.reduce((total,item)=>total+(item.sku===refund.sku?item.net_usd*Math.min(qty,refund.qty)/qty:0),0);
       return base>0?[{key:refund.credit_note_id||refund.refund_id,at:refund.created_at,base}]:[];
     });
-    const staff_name=r.staff.find(x=>x.staff_id===sid)?.name||rule?.staff_name||sid;
+    const staff_name=rule?.staff_name||r.staff.find(x=>x.staff_id===sid)?.name||sid;
     return applyStaffCommission({order_id:order.order_id,order_name:order.name,order_date:order.created_at,order_kind,kit_type,
       source_updated_at:order.source_updated_at,source_paid_at:order.source_paid_at,staff_id:sid,staff_name,currency:order.currency,
       exceptions,gross_base_usd:round(sum("gross_usd"),6),discount_usd:round(sum("discount_usd"),6),net_base_usd:round(sum("net_usd"),6),
