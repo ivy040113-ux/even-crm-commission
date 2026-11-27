@@ -40,11 +40,12 @@
       <div id="dashboardTiles" class="grid tiles"></div>
       <div class="dashboard-grid">
         <div class="card">
-          <div class="card-head"><div><h2>可结算商品佣金趋势</h2><p class="card-sub">按最终全额回款月 · USD 订单原币</p></div><span class="legend">不含签约费，不跨币种合计</span></div>
+          <div class="card-head trend-head"><div><h2>可结算商品佣金趋势</h2><p class="card-sub">按最终全额回款月 · 近 12 个月</p></div><label>订单原币 <select id="trendCurrency" class="input"><option value="USD">USD</option></select></label></div>
           <div id="trendChart" class="chart-box"></div>
+          <p id="trendStatus" class="card-sub" aria-live="polite">金额为商品佣金，签约费单独计算。</p>
         </div>
         <div class="card">
-          <div class="card-head"><div><h2>本月财务动作</h2><p class="card-sub">同一财务完成生成、确认、锁定与支付</p></div></div>
+          <div class="card-head"><div><h2>本月财务动作</h2><p class="card-sub">从实时预览到支付登记</p></div></div>
           <div id="workflowSteps" class="workflow-steps"></div>
         </div>
       </div>
@@ -61,16 +62,17 @@
     <section class="tab-panel" data-panel="settlements">
       <div class="settlement-banner">
         <div><span class="eyebrow">MONTHLY SETTLEMENT</span><h2 id="settlementPeriodTitle">本月结算</h2><p>按订单头的付款状态和最终回款日期判断结算资格，仅纳入所选月份全额回款的合格订单。</p></div>
-        <div class="banner-actions"><button class="btn" data-action="export-period">导出 Excel</button><button class="btn btn-primary" data-action="generate-period">生成 / 重建草稿</button></div>
+        <div class="banner-actions"><button class="btn" data-action="export-period">导出批次 Excel</button></div>
       </div>
-      <div class="status-guide"><span>① 生成草稿</span><i></i><span>② 财务确认</span><i></i><span>③ 锁定金额</span><i></i><span>④ 登记支付</span></div>
+      <div class="status-guide"><span>实时预览</span><i></i><span>财务确认</span><i></i><span>锁定金额</span><i></i><span>登记支付</span></div>
       <div class="card">
         <div class="toolbar">
-          <select id="settlementStatus" class="input"><option value="">全部状态</option><option value="draft">草稿</option><option value="confirmed">已确认</option><option value="locked">已锁定</option><option value="paid">已支付</option></select>
+          <select id="settlementStatus" class="input"><option value="">全部状态</option><option value="preview">实时预览</option><option value="draft">旧草稿</option><option value="confirmed">已确认</option><option value="locked">已锁定</option><option value="paid">已支付</option></select>
           <select id="settlementStaff" class="input"><option value="">全部销售</option></select>
           <button class="btn" data-action="load-settlements">查询</button>
           <span id="settlementCount" class="muted toolbar-note"></span>
         </div>
+        <p id="settlementFreshness" class="card-sub" aria-live="polite"></p>
         <div class="table-wrap"><table id="settlementsTable"></table></div>
       </div>
     </section>
@@ -113,7 +115,8 @@
     <section class="tab-panel" data-panel="exceptions">
       <div class="card">
         <div class="card-head"><div><h2>异常与人工复核</h2><p class="card-sub">配置异常、缺失回款日期和未分摊退款集中处理</p></div><span id="exceptionsCount" class="muted"></span></div>
-        <div class="toolbar"><input id="exceptionSearch" class="input wide" placeholder="订单号 / CRM ID" /><select id="exceptionType" class="input"><option value="">全部异常类型</option></select><button class="btn" data-action="load-exceptions">查询</button></div>
+        <div class="toolbar"><input id="exceptionSearch" class="input wide" placeholder="订单号 / CRM ID" /><select id="exceptionType" class="input" aria-label="异常分类"><option value="">全部分类</option><option value="order">订单与商品</option><option value="rules">人员与结算规则</option><option value="payments">回款待核对</option><option value="refunds">退款与调整</option></select><button class="btn" data-action="load-exceptions">查询</button></div>
+        <p id="exceptionFreshness" class="card-sub" aria-live="polite"></p>
         <div class="table-wrap"><table id="exceptionsTable"></table></div>
         <div class="pager"><button class="btn btn-mini" data-action="exceptions-prev">上一页</button><span id="exceptionsPage" class="muted"></span><button class="btn btn-mini" data-action="exceptions-next">下一页</button></div>
       </div>

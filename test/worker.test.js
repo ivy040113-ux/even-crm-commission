@@ -8,6 +8,7 @@ import worker from "../dist/server/index.js";
 function sqlite() {
   const db=new DatabaseSync(":memory:");
   db.exec(readFileSync("drizzle/0000_commission.sql","utf8"));
+  db.exec(readFileSync("drizzle/0001_live_previews.sql","utf8"));
   return {
     prepare(sql) {
       const query=db.prepare(sql);
@@ -78,8 +79,28 @@ async function dummyFetch(url,options) {
         throw Error(c.operator);
       };
     });
-    records=records.filter(row=>body.filter.expression.includes(" OR ")
-      ?checks.some(fn=>fn(row)):checks.every(fn=>fn(row)));
+    const tokens=body.filter.expression.match(/\d+|AND|OR|[()]/g);
+    records=records.filter(row=>{
+      let position=0;
+      const term=()=>{
+        const token=tokens[position++];
+        if (token!=="(") return checks[Number(token)-1](row);
+        const result=or();
+        assert.equal(tokens[position++],")");
+        return result;
+      };
+      const and=()=>{
+        let value=term();
+        while (tokens[position]==="AND") {position++;const next=term();value=value&&next;}
+        return value;
+      };
+      const or=()=>{
+        let value=and();
+        while (tokens[position]==="OR") {position++;const next=and();value=value||next;}
+        return value;
+      };
+      return or();
+    });
   }
   if (body.order_by) records.sort((a,b)=>{
     for (const column of body.order_by) {
@@ -130,10 +151,10 @@ test("private Worker reads CRM directly and persists only settlement records",as
       assert.equal((await get("/api/finance/orders/"+id)).commissions[0].eligible,0);
     }
     assert.ok((await get("/api/finance/orders?period=2026-11&paid_month=2026-11")).items.length>0);
-    assert.ok((await get("/api/finance/exceptions?period=2026-10")).items.length>0);
+    assert.deepEqual((await get("/api/finance/exceptions?period=2026-10")).items,[]);
     assert.equal((await get("/api/finance/payments")).items.length,1);
     assert.equal((await get("/api/finance/after-sales")).items.length,0);
-    assert.equal((await get("/api/finance/overview?period=2026-11")).paid_orders,5);
+    assert.equal((await get("/api/finance/overview?period=2026-11")).paid_orders,null);
     assert.ok((await get("/api/finance/audit")).items.length);
     let job=await get("/api/finance/settlements/generate",{period:"2026-11"});
     while (!job.done) job=await get("/api/finance/settlements/step",{id:job.id});
@@ -170,4 +191,111 @@ test("CRM redirects are refused without forwarding credentials",async()=>{
     assert.ok(calls.length>0);
     assert.ok(calls.every(url=>new URL(url).hostname==="ae-openapi.feishu.cn"));
   } finally {globalThis.fetch=oldFetch;}
+});
+
+test("automatic preview produces independent history, scoped issues, and immutable confirmed detail",async()=>{
+  const originalFetch=globalThis.fetch, realNow=Date.now;
+  let now=ms(11,27), requests=0;
+  Date.now=()=>now;
+  const baseline=structuredClone(example);
+  globalThis.fetch=(...args)=>{requests++;return dummyFetch(...args);};
+  try {
+    example.sales_staff.push({_id:"x",sales_agent:"另一个样例"});
+    example.currency.push({_id:"usd",iso_code:"USD"});
+    example.order.push(head("usd-current",10,11,"paid",{total_currency_fcy_1:{_id:"usd"},discount_amount_usd:30}));
+    example.order_details.push({_id:"l-usd",order:{_id:"usd-current"},sales_consultant:{_id:"x"},lineitem_sku:"S200M1XNAH",
+      lineitem_quantity:2,lineitem_price_usd:120,lineitem_price_fcy:120});
+    const DB=sqlite();
+    const env={DB,CRM_CLIENT_ID:"only-test-id",CRM_CLIENT_SECRET:"only-test-secret"};
+    const req=(path,body,identity=true)=>worker.fetch(new Request("https://unit.invalid"+path,{
+      method:body?"POST":"GET",body:body?JSON.stringify(body):undefined,
+      headers:identity?{"oai-authenticated-user-id":"owner"}:{},
+    }),env);
+    const call=async(path,body)=>{
+      const response=await req(path,body);
+      const item=await response.json();
+      assert.equal(response.status,200,JSON.stringify(item));
+      return item;
+    };
+    const route="/api/finance/settlements?period=2026-11";
+    const overview="/api/finance/overview?period=2026-11";
+    const exception="/api/finance/exceptions?period=2026-11";
+    const tick=()=>call("/api/finance/preview/advance",{period:"2026-11",unassigned:true});
+    const drive=async()=>{
+      for (let i=0;i<90;i++) {
+        const step=await tick();
+        assert.equal(step.phase?.error||null,null,JSON.stringify(step));
+        if (!step.again) return;
+      }
+      assert.fail("advance did not end");
+    };
+    const staff=staff_id=>({staff_id,staff_name:staff_id,effective_from:"2020-01-01",starter_rate:.1,reorder_rate:.1,
+      signing_fee:0,signing_fee_currency:"EUR",settlement_currency:"EUR"});
+    await call("/api/finance/rules/staff",staff("s"));
+    await call("/api/finance/rules/staff",staff("x"));
+    const before=requests;
+    const cold=await call(overview);
+    assert.equal(cold.trend.length,12);
+    assert.equal(cold.trend[0].period,"2025-12");
+    assert.equal(cold.trend[0].known,false);
+    assert.equal(requests,before,"cold view should not read full CRM before responding");
+    const home=await req("/");
+    assert.doesNotMatch(await home.text(),/生成 \/ 重建草稿/);
+    await drive();
+    const month=await call(route);
+    const app=await call(overview);
+    assert.equal(month.preview.phase,"ready");
+    assert.equal(month.items.find(x=>x.staff_id==="s").payable_amount,19.7);
+    assert.equal(month.items.find(x=>x.staff_id==="x").payable_amount,null);
+    assert.deepEqual(month.items.find(x=>x.staff_id==="x").missing_fx,["EUR","USD"]);
+    assert.deepEqual(app.trend.find(x=>x.period==="2026-11").amounts,{EUR:19.7,USD:21});
+    assert.equal(app.trend.find(x=>x.period==="2026-10").amounts.EUR,10.5);
+    assert.equal(app.trend[0].known,true);
+    assert.deepEqual(app.trend[0].amounts,{});
+    assert.equal(DB.prepare("SELECT count(*) AS n FROM batch").bind().first().n,0);
+    const issues=await call(exception);
+    assert.equal(issues.categories.length,4);
+    assert.ok(issues.items.some(x=>x.order_id==="no-date"&&x.paid_month===null));
+    assert.ok(issues.items.some(x=>x.order_id==="missing-price"&&x.issues.some(e=>e.group==="order")));
+    assert.ok(!issues.items.some(x=>x.order_id==="partial"));
+    assert.equal((await call(exception+"&type=rules")).items.length,1);
+    assert.ok(issues.total>=3);
+    assert.equal((await call("/api/finance/preview/orders?period=2026-11&staff_id=s&currency=EUR")).total,2);
+    const after=requests;
+    await call(overview);
+    await call(route);
+    assert.equal(requests,after,"warm views should serve completed results without another CRM request");
+
+    const moved=example.order.find(r=>r._id==="current");
+    moved.paid_at=ms(10,5);
+    moved._updatedAt=now+200;
+    example.order_details_discount[0]._updatedAt=now+200;
+    example.order_details_discount[0].presentment_money_amount=18;
+    now+=62000;
+    const denied=await req("/api/finance/preview/confirm",{period:"2026-11",staff_id:"s",version:month.preview.version});
+    assert.equal(denied.status,409);
+    await drive();
+    const changed=await call(overview);
+    assert.equal(changed.trend.find(x=>x.period==="2026-10").amounts.EUR,21);
+    assert.equal(changed.trend.find(x=>x.period==="2026-11").amounts.EUR,8.2);
+    const recalculated=await call(route);
+    const confirmed=await call("/api/finance/preview/confirm",{period:"2026-11",staff_id:"s",version:recalculated.preview.version});
+    const batch="/api/finance/settlements/"+confirmed.batch_id;
+    assert.equal((await call(batch)).batch.payable_amount,8.2);
+    assert.equal(DB.prepare("SELECT count(*) AS n FROM batch WHERE period='2026-10'").bind().first().n,0);
+    await call(batch+"/action",{action:"lock"});
+    example.order_details.find(x=>x._id==="l-line").lineitem_price_fcy=70;
+    example.order_details.find(x=>x._id==="l-line")._updatedAt=now+150;
+    now+=62000;
+    await drive();
+    assert.equal((await call(overview)).trend.find(x=>x.period==="2026-11").amounts.EUR,12.2);
+    const saved=await call(batch);
+    assert.equal(saved.batch.payable_amount,8.2);
+    assert.equal(saved.batch.status,"locked");
+    assert.equal(saved.lines[0].amount,8.2);
+  } finally {
+    Object.assign(example,baseline);
+    Date.now=realNow;
+    globalThis.fetch=originalFetch;
+  }
 });

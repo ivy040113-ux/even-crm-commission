@@ -184,3 +184,11 @@ td.wrap, th.wrap { white-space: normal; min-width: 170px; }
   .info-grid, .form-grid, .form-grid.compact-form { grid-template-columns: 1fr 1fr; }
   .exception-item { grid-template-columns: 1fr auto; }
 }
+
+.trend-head label { display:flex; align-items:center; gap:8px; white-space:nowrap; font-size:13px; color:var(--muted); }
+.trend-head label .input { min-width:65px; }
+#trendStatus, #settlementFreshness, #exceptionFreshness { margin:9px 0 12px; min-height:1.3em; }
+.pill.preview { background:var(--primary-soft); color:var(--primary); }
+.issue-details { margin-top:6px; }
+.issue-details summary { cursor:pointer; color:var(--primary); }
+.issue-details ul { margin:6px 0 0; padding-left:20px; }

@@ -39,29 +39,6 @@ export async function batchDetail(db,id) {
   return {batch,lines,audit:logs,allocations};
 }
 
-export async function overview(crm,db,period) {
-  monthCheck(period);
-  const [created,paid,batches,latest,adjustments]=await Promise.all([
-    crm.query("order",{select:["_id"],size:1,count:true,conditions:monthFilter("created_time",period)}),
-    crm.query("order",{select:["_id"],size:1,count:true,conditions:monthFilter("paid_at",period)}),
-    batchList(db,new URLSearchParams({period})),
-    one(db,"SELECT id FROM job WHERE period=? AND status='completed' ORDER BY created_at DESC LIMIT 1",period),
-    all(db,"SELECT currency,round(sum(remaining_amount),2) AS amount,count(*) AS count FROM adjustment WHERE remaining_amount>0 GROUP BY currency"),
-  ]);
-  const items=latest?await all(db,`SELECT json_extract(data,'$.currency') AS currency,
-    count(*) AS orders,round(sum(json_extract(data,'$.commission_usd')),2) AS amount
-    FROM job_item WHERE job_id=? AND eligible=1 GROUP BY json_extract(data,'$.currency')`,latest.id):[];
-  const exceptions=latest?await all(db,`SELECT data FROM job_item WHERE job_id=? AND json_array_length(data,'$.exceptions')>0 LIMIT 8`,latest.id):[];
-  const trend=await all(db,`SELECT b.period,sum(json_extract(j.data,'$.commission_usd')) AS commission_usd
-      FROM batch b JOIN job_item j ON j.job_id=b.job_id AND j.staff_id=b.staff_id AND j.eligible=1
-      WHERE json_extract(j.data,'$.currency')='USD' GROUP BY b.period ORDER BY b.period DESC LIMIT 8`);
-  return {period,accrued:{orders:created.total,items:[]},paid_orders:paid.total,
-    eligible:{orders:latest?items.reduce((n,x)=>n+x.orders,0):null,items},
-    open_exceptions:latest?(await one(db,"SELECT count(*) AS n FROM job_item WHERE job_id=? AND json_array_length(data,'$.exceptions')>0",latest.id)).n:null,
-    pending_refund:{items:adjustments,count:adjustments.reduce((n,r)=>n+r.count,0)},batches:batches.items,trend:trend.reverse(),
-    exceptions:exceptions.map(r=>readJson(r.data))};
-}
-
 export async function startJob(crm,db,actor,period) {
   monthCheck(period);
   const current=await one(db,"SELECT * FROM job WHERE period=? AND status IN ('pending','running')",period);
@@ -95,12 +72,13 @@ async function activeRefunds(db,period,sid,currency) {
     AND currency=? ORDER BY event_month,adjustment_id`,period,sid,currency)).map(r=>({...r,...readJson(r.data)}));
 }
 
-async function carryRefunds(crm,db,period) {
+export async function collectCarryRefunds(crm,db,period) {
   const monthRows=await crm.all("refund_details",{conditions:monthFilter("_createdAt",period,"refund_details")});
-  if (!monthRows.length) return;
+  if (!monthRows.length) return [];
   const docIds=monthRows.map(r=>reference(r.lookup_1e244ada11f));
   const notes=new Map((await crm.related("credit_note","_id",docIds,{lookup:false})).map(n=>[reference(n._id),n]));
   const orders=[...new Set(monthRows.map(r=>reference(r.order_no)).filter(Boolean))];
+  const projected=[];
   for (const group of chunks(orders,40)) {
     const originals=await all(db,`SELECT b.batch_id,b.currency,b.data AS batch,j.data AS record,j.staff_id,j.order_id FROM batch b
       JOIN job_item j ON j.job_id=b.job_id AND j.staff_id=b.staff_id WHERE b.status IN ('confirmed','locked','paid')
@@ -130,16 +108,23 @@ async function carryRefunds(crm,db,period) {
           staff_name:original.staff_name,refundValue:deduction,original,source_batch_id:row.batch_id});
       }
     }
-    for (const part of chunks([...sums],35)) {
-      await db.batch(part.map(([key,r])=>{
-        const amount=round(r.original.settlement_amount*Math.min(1,r.refundValue/r.original.commission_usd));
-        const detail={staff_name:r.staff_name,source_batch_id:r.source_batch_id,adjustment_type:"refund",
-          reason:"按原批次的结算金额及退款比例冲减",refund_key:key};
-        return statement(db,`INSERT INTO adjustment(order_id,staff_id,event_month,currency,amount,remaining_amount,data,refund_key)
-          SELECT ?,?,?,?,?,?,?,? WHERE ?>0 ON CONFLICT(refund_key) DO NOTHING`,r.order_id,r.staff_id,r.event_month,r.currency,
-           amount,amount,JSON.stringify(detail),key,amount);
-      }));
+    for (const [key,r] of sums) {
+      const amount=round(r.original.settlement_amount*Math.min(1,r.refundValue/r.original.commission_usd));
+      if (!(amount>0)) continue;
+      const detail={staff_name:r.staff_name,source_batch_id:r.source_batch_id,adjustment_type:"refund",
+        reason:"按原批次的结算金额及退款比例冲减",refund_key:key};
+      projected.push({order_id:r.order_id,staff_id:r.staff_id,event_month:r.event_month,currency:r.currency,
+        amount,remaining_amount:amount,data:detail,...detail});
     }
+  }
+  return projected;
+}
+
+async function carryRefunds(crm,db,period) {
+  for (const part of chunks(await collectCarryRefunds(crm,db,period),35)) {
+    await db.batch(part.map(r=>statement(db,`INSERT OR IGNORE INTO adjustment
+      (order_id,staff_id,event_month,currency,amount,remaining_amount,data,refund_key) VALUES(?,?,?,?,?,?,?,?)`,
+      r.order_id,r.staff_id,r.event_month,r.currency,r.amount,r.amount,JSON.stringify(r.data),r.refund_key)));
   }
 }
 
@@ -294,6 +279,6 @@ export async function manualAdjustment(crm,db,actor,body) {
     adjustment_type:"manual"};
   await db.batch([statement(db,`INSERT INTO adjustment(order_id,staff_id,event_month,currency,amount,remaining_amount,data)
     VALUES (?,?,?,?,?,?,?)`,body.order_id,source.staff_id,period,currency,round(amount),round(amount),JSON.stringify(detail)),
-    audit(db,actor,"adjustment",body.order_id,"manual_create",detail)]);
+    audit(db,actor,"adjustment",body.order_id,"manual_create",{...detail,event_month:period})]);
   return {ok:true};
 }

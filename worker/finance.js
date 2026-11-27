@@ -124,14 +124,13 @@ function refundRow(raw, notes) {
     cn_no:note?.cn_no,cn_status:note?.status,created_at:dateMs(note?._createdAt)||dateMs(raw._createdAt)};
 }
 
-async function firstOrder(crm,id) {
-  if (!id) return "";
+async function firstOrderInfo(crm,id) {
   for (let offset=0;;offset+=15) {
     const {items}=await crm.query("order",{select:["_id","created_time","order_type","financial_status_1"],size:15,offset,
       conditions:[condition("order","customer",{_id:id})],
       orderBy:[{field:"created_time",direction:"asc"},{field:"_id",direction:"asc"}]});
     const first=items.find(r=>!isExcluded(r));
-    if (first||items.length<15) return reference(first?._id);
+    if (first||items.length<15) return {first_id:reference(first?._id),first_date:dateMs(first?.created_time)};
   }
 }
 
@@ -226,14 +225,29 @@ export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[
   });
 }
 
-export async function hydrate(crm,db,source,{customerNames=false}={}) {
+async function firstOrdersForPreview(crm,db,ids) {
+  if (!ids.length) return [];
+  const checked=Date.now();
+  const known=new Map((await all(db,`SELECT customer.id,customer.first_id FROM preview_customer customer
+    JOIN json_each(?) ids ON ids.value=customer.id WHERE customer.checked_at>=?`,JSON.stringify(ids),checked-8*3600000))
+    .map(row=>[row.id,row.first_id]));
+  const missing=ids.filter(id=>!known.has(id));
+  const updates=await mapLimited(missing,5,async id=>({id,...await firstOrderInfo(crm,id)}));
+  if (updates.length) await run(db,`INSERT OR REPLACE INTO preview_customer(id,first_id,first_date,checked_at)
+    SELECT json_extract(value,'$.id'),json_extract(value,'$.first_id'),json_extract(value,'$.first_date'),?
+    FROM json_each(?)`,checked,JSON.stringify(updates));
+  for (const value of updates) known.set(value.id,value.first_id);
+  return ids.map(id=>known.get(id));
+}
+
+export async function hydrate(crm,db,source,{customerNames=false,preview=false}={}) {
   if (!source.length) return [];
   const ids=source.map(o=>reference(o._id));
   const customers=[...new Set(source.map(o=>reference(o.customer)).filter(Boolean))];
   const validCustomers=[...new Set(source.filter(o=>!isExcluded(o)).map(o=>reference(o.customer)).filter(Boolean))];
   const [r,rawLines,firsts,reviewRows,refundsRaw,after,customersRaw] = await Promise.all([
     rules(crm,db), crm.related("order_details","order",ids),
-    mapLimited(validCustomers,4,id=>firstOrder(crm,id)),
+    preview?firstOrdersForPreview(crm,db,validCustomers):mapLimited(validCustomers,4,async id=>(await firstOrderInfo(crm,id)).first_id),
     all(db,`SELECT id,data FROM rule WHERE kind='review' AND json_extract(data,'$.order_id') IN (${ids.map(()=>"?").join(",")})`,...ids),
     crm.related("refund_details","order_no",ids),crm.related("after_sales_order","order",ids),
     customerNames?crm.related("customer","_id",customers,{lookup:false}):[],
@@ -248,16 +262,24 @@ export async function hydrate(crm,db,source,{customerNames=false}={}) {
   return source.map(raw=>{
     const order=orderRow(raw,r);
     order.customer_name=people.get(order.customer_id)?.client_name;
-    const lines=rawLines.filter(l=>reference(l.order)===order.order_id).map(l=>orderLine(l,discounts,order.currency));
+    const sourceLines=rawLines.filter(l=>reference(l.order)===order.order_id);
+    const lines=sourceLines.map(l=>orderLine(l,discounts,order.currency));
     const relatedAfter=after.filter(x=>reference(x.order)===order.order_id);
     const refunds=refundsRaw.filter(x=>reference(x.order_no)===order.order_id).map(x=>refundRow(x,memo));
     const reviews=review.filter(x=>x.order_id===order.order_id);
     const commissions=calculate(order,lines,customerFirst.get(order.customer_id),r,mapBy(reviews,"review_type"),refunds,relatedAfter);
-    return {order,lines,commissions,refunds,reviews,after_sales:relatedAfter.map(afterSale)};
+    const links=preview?{
+      order_details:sourceLines.map(l=>reference(l._id)),
+      order_details_discount:sourceLines.flatMap(l=>references(l.lookup_8e2853ef075)),
+      after_sales_order:relatedAfter.map(x=>reference(x._id)),
+      refund_details:refunds.map(x=>x.refund_id),
+      credit_note:refunds.map(x=>x.credit_note_id),
+    }:undefined;
+    return {order,lines,commissions,refunds,reviews,after_sales:relatedAfter.map(afterSale),links};
   });
 }
 
-export async function getOrders(crm,db,q, exceptions=false) {
+export async function getOrders(crm,db,q) {
   const period=monthCheck(q.get("paid_month")||q.get("period"));
   const search=(q.get("q")||"").trim().slice(0,150);
   const page=Math.max(1,Math.min(100000,Number(q.get("page"))||1));
@@ -274,17 +296,12 @@ export async function getOrders(crm,db,q, exceptions=false) {
   }
   const {items,total}=await crm.query("order",{size,offset:(page-1)*size,count:true,orderBy:[
     {field:"created_time",direction:"desc"},{field:"_id",direction:"desc"}],conditions,expression});
-  const hydrated=await hydrate(crm,db,items,{customerNames:!exceptions});
+  const hydrated=await hydrate(crm,db,items,{customerNames:true});
   let results=hydrated.flatMap(({order,commissions})=>commissions.length?commissions.map(c=>({...order,...c})):order);
-  if (exceptions) {
-    results=results.flatMap(row=>(row.exceptions||[]).map(exc=>({...row,...exc,status:"open"})));
-    if (q.get("type")) results=results.filter(row=>row.code===q.get("type"));
-  } else {
-    if (["first","reorder"].includes(q.get("order_kind"))) results=results.filter(row=>row.order_kind===q.get("order_kind"));
-    if (q.get("eligible")!==null) results=results.filter(row=>Number(row.eligible||0)===Number(q.get("eligible")));
-    if (q.get("staff_id")) results=results.filter(row=>row.staff_id===q.get("staff_id"));
-    if (q.get("exception")==="1") results=results.filter(row=>row.exceptions?.length);
-  }
+  if (["first","reorder"].includes(q.get("order_kind"))) results=results.filter(row=>row.order_kind===q.get("order_kind"));
+  if (q.get("eligible")!==null) results=results.filter(row=>Number(row.eligible||0)===Number(q.get("eligible")));
+  if (q.get("staff_id")) results=results.filter(row=>row.staff_id===q.get("staff_id"));
+  if (q.get("exception")==="1") results=results.filter(row=>row.exceptions?.length);
   return {items:results,total:total??(page-1)*size+items.length,page,size,source_count:items.length};
 }
 

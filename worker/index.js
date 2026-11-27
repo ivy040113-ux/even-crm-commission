@@ -1,7 +1,8 @@
 import assets from "site-assets";
 import { AppError, configured, currentMonth, makeCRM, monthCheck, monthFilter, relativeMonth } from "./crm.js";
 import { all, directory, fxRows, getOrder, getOrders, one, receipts, rules, saveRule } from "./finance.js";
-import { batchAction, batchDetail, batchList, listAdjustments, manualAdjustment, overview, startJob, stepJob } from "./settlements.js";
+import { batchAction, batchDetail, listAdjustments, manualAdjustment, startJob, stepJob } from "./settlements.js";
+import { advance, confirmPreview, listExceptions, overviewPreview, previewDetails, settlementPreview } from "./preview.js";
 import { exportPeriod } from "./excel.js";
 
 const json = (body,status=200)=>Response.json(body,{status,headers:{"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}});
@@ -17,7 +18,7 @@ async function readiness(env) {
     const [staff,orders]=await Promise.all([
       crm.query("sales_staff",{select:["_id"],size:1}),
       crm.query("order",{select:["_id"],size:1,conditions:monthFilter("created_time",currentMonth())}),
-      one(env.DB,"SELECT count(*) AS count FROM batch"),
+      one(env.DB,"SELECT count(*) AS count FROM preview_month"),
     ]);
     return json({ready:true,database:"ready",crm:"connected",has_staff:staff.items.length>0,has_current_orders:orders.items.length>0});
   } catch (error) {
@@ -37,13 +38,17 @@ async function get(crm,db,url,env) {
     const current=currentMonth();
     return {current,periods:Array.from({length:24},(_,i)=>relativeMonth(current,-i)),staff:data.staff};
   }
-  if (path==="/api/finance/overview") return overview(crm,db,monthCheck(period));
-  if (path==="/api/finance/settlements") return batchList(db,q);
+  if (path==="/api/finance/overview") return overviewPreview(db,monthCheck(period));
+  if (path==="/api/finance/settlements") {
+    if (!q.has("period")) q.set("period",period);
+    return settlementPreview(db,q);
+  }
+  if (path==="/api/finance/preview/orders") return previewDetails(db,q);
   if (path==="/api/finance/settlements/export") return exportPeriod(db,period);
   if (/^\/api\/finance\/settlements\/\d+$/.test(path)) return batchDetail(db,Number(path.split("/").at(-1)));
   if (path==="/api/finance/orders"||path==="/api/finance/exceptions") {
     if (!q.has("period")) q.set("period",period);
-    return getOrders(crm,db,q,path.endsWith("/exceptions"));
+    return path.endsWith("/exceptions")?listExceptions(db,q):getOrders(crm,db,q);
   }
   const order=path.match(/^\/api\/finance\/orders\/([^/]+)$/);
   if (order) return getOrder(crm,db,decodeURIComponent(order[1]));
@@ -58,6 +63,8 @@ async function get(crm,db,url,env) {
 }
 
 async function post(crm,db,path,body,actor) {
+  if (path==="/api/finance/preview/confirm") return confirmPreview(crm,db,actor,body);
+  if (path==="/api/finance/preview/advance") return advance(crm,db,body.period,body.unassigned===true);
   if (path==="/api/finance/settlements/generate") return startJob(crm,db,actor,body.period);
   if (path==="/api/finance/settlements/step") {
     if (typeof body.id!=="string"||!/^[a-f0-9-]{36}$/.test(body.id)) throw new AppError("月结任务编号无效");
@@ -79,6 +86,15 @@ export default {
     const url=new URL(request.url);
     const {pathname:path}=url;
     if (request.method==="GET"&&path==="/healthz") return readiness(env);
+    // The owner-only Sites service identity can prepare computed views without financial write access.
+    if (request.method==="POST"&&path==="/preview-tick"&&!request.headers.has("Origin")) {
+      try {
+        const body=await request.json();
+        return json(await advance(makeCRM(env,{fresh:true}),env.DB,body.period,body.unassigned===true));
+      } catch (error) {
+        return json({error:error instanceof AppError?error.message:"预览暂时无法更新"},error.status||503);
+      }
+    }
     if (request.method==="GET"&&Object.hasOwn(staticNames,path)) {
       return new Response(assets[staticNames[path]],{headers:{"Content-Type":contentTypes[path],"Cache-Control":"private, no-store",
         "X-Content-Type-Options":"nosniff",
@@ -93,7 +109,7 @@ export default {
       const origin=request.headers.get("Origin");
       if (mutating&&origin&&origin!==url.origin) return json({error:"请求来源无效"},403);
       if (!env.DB) throw new AppError("站点云数据库尚未绑定",503);
-      const crm=makeCRM(env,{fresh:path.endsWith("/generate")||path.endsWith("/action")});
+      const crm=makeCRM(env,{fresh:path.endsWith("/generate")||path.endsWith("/action")||path.endsWith("/advance")||path.endsWith("/confirm")});
       if (!mutating&&request.method!=="GET") return json({error:"请求方法不可用"},405);
       const result=mutating
         ? await post(crm,env.DB,path,await request.json(),actor)
