@@ -203,13 +203,13 @@ export async function scanMonth(crm,db,initial) {
   const period=initial.period;
   let state=initial;
   for (let page=0;page<3;page++) {
-    const filters=period===UNASSIGNED
-      ?["paid","refunded","partially_refunded"].map(status=>condition("order","financial_status_1",status))
-      :monthFilter("paid_at",period);
-    let expression=period===UNASSIGNED?"(1 OR 2 OR 3)":"(1 AND 2)";
+    // CRM cannot filter missing paid_at or this payment status field. During
+    // initialization only, scan the minimal headers and keep the missing dates.
+    const filters=period===UNASSIGNED?[]:monthFilter("paid_at",period);
+    let expression=period===UNASSIGNED?"":"(1 AND 2)";
     if (state.scan_key) {
       filters.push(condition("order","_id",state.scan_key,"greaterThan"));
-      expression+=` AND ${filters.length}`;
+      expression=expression?`${expression} AND ${filters.length}`:"1";
     }
     const result=await crm.query("order",{select:period===UNASSIGNED?["_id","paid_at","order_type","financial_status_1"]:["_id"],
       size:pageSize,count:state.expected==null,conditions:filters,expression,orderBy:[{field:"_id",direction:"asc"}]});
