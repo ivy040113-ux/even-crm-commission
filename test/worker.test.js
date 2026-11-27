@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {DatabaseSync} from "node:sqlite";
+import {test} from "node:test";
+import {unzipSync,strFromU8} from "fflate";
+import worker from "../dist/server/index.js";
+
+function sqlite() {
+  const db=new DatabaseSync(":memory:");
+  db.exec(readFileSync("drizzle/0000_commission.sql","utf8"));
+  return {
+    prepare(sql) {
+      const query=db.prepare(sql);
+      return {bind(...args){return {
+        all(){return {results:query.all(...args)};},
+        first(){return query.get(...args);},
+        run(){return {meta:query.run(...args)};},
+      };}};
+    },
+    async batch(commands) {
+      db.exec("BEGIN");
+      try {
+        const results=commands.map(c=>c.run());
+        db.exec("COMMIT");
+        return results;
+      } catch(e) {db.exec("ROLLBACK");throw e;}
+    },
+  };
+}
+
+const ms=(m,day=1)=>Date.UTC(2026,m-1,day,12);
+const head=(id,m,paid,status="paid",other={})=>({_id:id,name:id,_updatedAt:ms(m),
+  customer:{_id:"c"},financial_status_1:status,total_currency_fcy_1:{_id:"eur"},
+  created_time:ms(m),paid_at:paid?ms(paid,5):null,discount_amount_fcy:15,discount_amount_usd:30,...other});
+const example = {
+  order:[head("first",7,null,"pending"),head("old",8,10),head("current",9,11),head("line",10,11),
+    head("partial",10,11,"partial"),head("no-date",10,null),head("missing-price",10,11),head("missing-discount",10,11)],
+  order_details:[],
+  order_details_discount:[{_id:"known",presentment_money_amount:8,shop_money_amount:16}],
+  sales_staff:[{_id:"s",sales_agent:"测试员工"}],
+  currency:[{_id:"eur",iso_code:"EUR"}],
+  customer:[{_id:"c",client_name:"测试客户"}],
+  payment_invoice:[{_id:"p",pi_no:"样例",order:[{_id:"partial"}]}],
+  commercial_invoice:[{_id:"ci",order:{_id:"current"}}],
+  after_sales_order:[],credit_note:[],refund_details:[],
+};
+for (const r of example.order) example.order_details.push({_id:"l-"+r._id,order:{_id:r._id},sales_consultant:{_id:"s"},
+  lineitem_sku:"S200M1XNAH",lineitem_quantity:2,lineitem_title:"测试商品",
+  lineitem_price_fcy:r._id==="missing-price"?null:r._id==="line"?50:60,lineitem_price_usd:120,
+  lookup_8e2853ef075:r._id==="line"?[{_id:"known"}]:r._id==="missing-discount"?[{_id:"missing"}]:[]});
+
+function output(data) {return Response.json({code:0,data});}
+function readValue(v) {return v && typeof v==="object"&&!Array.isArray(v)?v._id:v;}
+async function dummyFetch(url,options) {
+  const endpoint=new URL(url);
+  assert.equal(endpoint.hostname,"ae-openapi.feishu.cn");
+  const body=JSON.parse(options.body);
+  if (endpoint.pathname.endsWith("/appToken")) return output({accessToken:"test-only-token",expireTime:Date.now()+3600000});
+  assert.equal(options.headers.Authorization,"test-only-token");
+  const object=endpoint.pathname.split("/").at(-2);
+  assert.ok(Object.hasOwn(example,object),object);
+  let records=example[object].slice();
+  if (body.filter) {
+    const checks=body.filter.conditions.map(c=> {
+      const key=JSON.parse(c.left.settings).fieldPath[0].fieldApiName;
+      const right=readValue(JSON.parse(c.right.settings).data);
+      return row=>{
+        let left=readValue(row[key]);
+        if (c.operator==="equals") return left===right;
+        if (c.operator==="greaterThan") return left>right;
+        if (c.operator==="lessThan") return left<right;
+        if (c.operator==="contains") {
+          if (Array.isArray(left)) return left.some(v=>readValue(v)===right);
+          return String(left??"").includes(right);
+        }
+        throw Error(c.operator);
+      };
+    });
+    records=records.filter(row=>body.filter.expression.includes(" OR ")
+      ?checks.some(fn=>fn(row)):checks.every(fn=>fn(row)));
+  }
+  if (body.order_by) records.sort((a,b)=>{
+    for (const column of body.order_by) {
+      const x=a[column.field],y=b[column.field];
+      if (x!==y) return (x<y?-1:1)*(column.direction==="asc"?1:-1);
+    }
+    return 0;
+  });
+  return output({items:records.slice(body.offset,body.offset+body.page_size).map(r=>
+    Object.fromEntries(body.select.filter(k=>Object.hasOwn(r,k)).map(k=>[k,r[k]]))),total:records.length});
+}
+
+test("private Worker reads CRM directly and persists only settlement records",async()=>{
+  const oldFetch=globalThis.fetch;
+  globalThis.fetch=dummyFetch;
+  try {
+    const env={DB:sqlite(),CRM_CLIENT_ID:"only-test-id",CRM_CLIENT_SECRET:"only-test-secret"};
+    const origin="https://unit.invalid";
+    const fetchSite=(path,body,identity=true)=>worker.fetch(new Request(origin+path,{
+      method:body?"POST":"GET",body:body?JSON.stringify(body):undefined,
+      headers:identity?{"oai-authenticated-user-id":"owner","oai-authenticated-user-email":"owner@example.invalid"}:{},
+    }),env);
+    const get=async (path,body)=>{
+      const res=await fetchSite(path,body);
+      const result=await res.json();
+      assert.equal(res.status,200,JSON.stringify(result));
+      return result;
+    };
+    assert.equal((await fetchSite("/api/finance/orders?period=2026-11",null,false)).status,401);
+    assert.match(await (await fetchSite("/")).text(), /财务工作台/);
+    const staff=await get("/api/finance/meta");
+    assert.ok(staff.staff.some(person=>person.staff_id==="s"));
+    await get("/api/finance/rules/staff",{staff_id:"s",staff_name:"测试员工",effective_from:"2020-01-01",
+      starter_rate:.10,reorder_rate:.10,signing_fee:0,signing_fee_currency:"EUR",settlement_currency:"EUR"});
+    const detail=await get("/api/finance/orders/current");
+    assert.equal(detail.lines[0].gross_order_currency,120);
+    assert.equal(detail.lines[0].discount_order_currency,15);
+    assert.equal(detail.commissions[0].commission_usd,10.5);
+    assert.equal(detail.commissions[0].eligible,1);
+    assert.equal((await get("/api/finance/orders/partial")).commissions[0].eligible,0);
+    assert.equal((await get("/api/finance/orders/no-date")).commissions[0].payment_status,"review");
+    for (const id of ["missing-price","missing-discount"]) {
+      assert.equal((await get("/api/finance/orders/"+id)).commissions[0].eligible,0);
+    }
+    assert.ok((await get("/api/finance/orders?period=2026-11&paid_month=2026-11")).items.length>0);
+    assert.ok((await get("/api/finance/exceptions?period=2026-10")).items.length>0);
+    assert.equal((await get("/api/finance/payments")).items.length,1);
+    assert.equal((await get("/api/finance/after-sales")).items.length,0);
+    assert.equal((await get("/api/finance/overview?period=2026-11")).paid_orders,5);
+    assert.ok((await get("/api/finance/audit")).items.length);
+    let job=await get("/api/finance/settlements/generate",{period:"2026-11"});
+    while (!job.done) job=await get("/api/finance/settlements/step",{id:job.id});
+    const {items:[batch]}=await get("/api/finance/settlements?period=2026-11");
+    assert.equal(batch.payable_amount,19.7);
+    const path="/api/finance/settlements/"+batch.batch_id;
+    const saved=await get(path);
+    assert.deepEqual(saved.lines.map(x=>x.order_id).sort(),["current","line"]);
+    const zip=unzipSync(new Uint8Array(await (await fetchSite("/api/finance/settlements/export?period=2026-11")).arrayBuffer()));
+    assert.match(strFromU8(zip["xl/workbook.xml"]),/销售汇总.*订单明细.*商品明细.*汇率与口径/);
+    assert.match(strFromU8(zip["xl/worksheets/sheet3.xml"]),/>105</);
+    example.order.find(x=>x._id==="current").financial_status_1="partial";
+    assert.equal((await fetchSite(path+"/action",{action:"confirm"})).status,400);
+    example.order.find(x=>x._id==="current").financial_status_1="paid";
+    assert.equal((await get(path+"/action",{action:"confirm"})).status,"confirmed");
+    assert.equal((await get(path+"/action",{action:"lock"})).status,"locked");
+    assert.equal((await get(path+"/action",{action:"pay",payment_ref:"local-test-record"})).status,"paid");
+  } finally {globalThis.fetch=oldFetch;}
+});

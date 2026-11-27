@@ -1,0 +1,89 @@
+import assets from "site-assets";
+import { AppError, configured, currentMonth, makeCRM, monthCheck, relativeMonth } from "./crm.js";
+import { all, directory, fxRows, getOrder, getOrders, receipts, rules, saveRule } from "./finance.js";
+import { batchAction, batchDetail, batchList, listAdjustments, manualAdjustment, overview, startJob, stepJob } from "./settlements.js";
+import { exportPeriod } from "./excel.js";
+
+const json = (body,status=200)=>Response.json(body,{status,headers:{"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}});
+const contentTypes={"/":"text/html; charset=utf-8","/app.js":"application/javascript; charset=utf-8","/styles.css":"text/css; charset=utf-8"};
+const staticNames={"/":"index.html","/app.js":"app.js","/styles.css":"styles.css"};
+
+async function get(crm,db,url,env) {
+  const {pathname:path,searchParams:q}=url;
+  const period=q.get("period")||currentMonth();
+  const page=Math.max(1,Math.min(10000,Number.parseInt(q.get("page"),10)||1));
+  if (path==="/api/health") return {ok:true,has_credentials:configured(env),source:"飞书 CRM API"};
+  if (path==="/api/finance/meta") {
+    const data=await directory(crm);
+    const current=currentMonth();
+    return {current,periods:Array.from({length:24},(_,i)=>relativeMonth(current,-i)),staff:data.staff};
+  }
+  if (path==="/api/finance/overview") return overview(crm,db,monthCheck(period));
+  if (path==="/api/finance/settlements") return batchList(db,q);
+  if (path==="/api/finance/settlements/export") return exportPeriod(db,period);
+  if (/^\/api\/finance\/settlements\/\d+$/.test(path)) return batchDetail(db,Number(path.split("/").at(-1)));
+  if (path==="/api/finance/orders"||path==="/api/finance/exceptions") {
+    if (!q.has("period")) q.set("period",period);
+    return getOrders(crm,db,q,path.endsWith("/exceptions"));
+  }
+  const order=path.match(/^\/api\/finance\/orders\/([^/]+)$/);
+  if (order) return getOrder(crm,db,decodeURIComponent(order[1]));
+  if (path==="/api/finance/payments") return receipts(crm,"payments",page);
+  if (path==="/api/finance/after-sales") return receipts(crm,"after-sales",page);
+  if (path==="/api/finance/refunds") return listAdjustments(db);
+  if (path==="/api/finance/rules/staff") return {items:(await rules(crm,db)).staffRules};
+  if (path==="/api/sku-rules") return {items:(await rules(crm,db)).skus};
+  if (path==="/api/finance/fx") return {items:await fxRows(db,q.get("period"))};
+  if (path==="/api/finance/audit") return {items:await all(db,"SELECT * FROM audit ORDER BY id DESC LIMIT 500")};
+  throw new AppError("接口不存在",404);
+}
+
+async function post(crm,db,path,body,actor) {
+  if (path==="/api/finance/settlements/generate") return startJob(crm,db,actor,body.period);
+  if (path==="/api/finance/settlements/step") {
+    if (typeof body.id!=="string"||!/^[a-f0-9-]{36}$/.test(body.id)) throw new AppError("月结任务编号无效");
+    return stepJob(crm,db,body.id);
+  }
+  const action=path.match(/^\/api\/finance\/settlements\/(\d+)\/action$/);
+  if (action) return batchAction(crm,db,actor,Number(action[1]),body);
+  const review=path.match(/^\/api\/finance\/orders\/([^/]+)\/review$/);
+  if (review) return saveRule(db,crm,actor,"review",{...body,order_id:decodeURIComponent(review[1])});
+  if (path==="/api/finance/refunds/manual") return manualAdjustment(crm,db,actor,body);
+  if (path==="/api/finance/rules/staff") return saveRule(db,crm,actor,"staff",body);
+  if (path==="/api/finance/rules/skus") return saveRule(db,crm,actor,"sku",body);
+  if (path==="/api/finance/fx") return saveRule(db,crm,actor,"fx",body);
+  throw new AppError("接口不存在",404);
+}
+
+export default {
+  async fetch(request,env) {
+    const url=new URL(request.url);
+    const {pathname:path}=url;
+    if (request.method==="GET"&&Object.hasOwn(staticNames,path)) {
+      return new Response(assets[staticNames[path]],{headers:{"Content-Type":contentTypes[path],"Cache-Control":"private, no-store",
+        "X-Content-Type-Options":"nosniff",
+        "Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'"}});
+    }
+    if (!path.startsWith("/api/")) return json({error:"页面不存在"},404);
+    const authenticated=request.headers.get("oai-authenticated-user-id");
+    if (!authenticated) return json({error:"请通过 Sites 登录后访问"},401);
+    const actor=request.headers.get("oai-authenticated-user-email")||authenticated;
+    try {
+      const mutating=request.method==="POST";
+      const origin=request.headers.get("Origin");
+      if (mutating&&origin&&origin!==url.origin) return json({error:"请求来源无效"},403);
+      if (!env.DB) throw new AppError("站点云数据库尚未绑定",503);
+      const crm=makeCRM(env,{fresh:path.endsWith("/generate")||path.endsWith("/action")});
+      if (!mutating&&request.method!=="GET") return json({error:"请求方法不可用"},405);
+      const result=mutating
+        ? await post(crm,env.DB,path,await request.json(),actor)
+        : await get(crm,env.DB,url,env);
+      return result instanceof Response?result:json(result);
+    } catch (error) {
+      if (error instanceof AppError) return json({error:error.message},error.status);
+      if (error instanceof SyntaxError || error instanceof URIError) return json({error:"请求参数格式有误"},400);
+      console.error("CRM commission request failed",error?.name);
+      return json({error:"站点暂时无法处理请求，请稍后重试"},500);
+    }
+  },
+};

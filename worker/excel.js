@@ -1,0 +1,76 @@
+import { strToU8, zipSync } from "fflate";
+import { AppError, chinaDate, monthCheck } from "./crm.js";
+import { readJson } from "./finance.js";
+import { batchList, batchDetail } from "./settlements.js";
+
+const xml = value=>String(value??"").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,"")
+  .replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&apos;"}[c]));
+const col = i=>String.fromCharCode(65+i);
+const xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const relational="http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const packageRel="http://schemas.openxmlformats.org/package/2006/relationships";
+const type="application/vnd.openxmlformats-officedocument.spreadsheetml";
+const declaration='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+
+function worksheet(data) {
+  return declaration+`<worksheet xmlns="${xmlns}"><sheetViews><sheetView workbookViewId="0">
+    <pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
+    <sheetData>${data.map((row,i)=>`<row r="${i+1}">${row.map((cell,j)=>{
+      const position=col(j)+(i+1), style=i===0?' s="1"':"";
+      if (typeof cell==="number"&&Number.isFinite(cell)) return `<c r="${position}"${style}><v>${cell}</v></c>`;
+      return `<c r="${position}" t="inlineStr"${style}><is><t xml:space="preserve">${xml(cell)}</t></is></c>`;
+    }).join("")}</row>`).join("")}</sheetData></worksheet>`;
+}
+
+export function workbook(tabs) {
+  const files={
+    "[Content_Types].xml":declaration+`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/xl/workbook.xml" ContentType="${type}.sheet.main+xml"/>
+      <Override PartName="/xl/styles.xml" ContentType="${type}.styles+xml"/>
+      ${tabs.map((_,i)=>`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="${type}.worksheet+xml"/>`).join("")}</Types>`,
+    "_rels/.rels":declaration+`<Relationships xmlns="${packageRel}"><Relationship Id="rId1" Type="${relational}/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+    "xl/workbook.xml":declaration+`<workbook xmlns="${xmlns}" xmlns:r="${relational}"><sheets>${tabs.map(([name],i)=>
+      `<sheet name="${xml(name)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join("")}</sheets></workbook>`,
+    "xl/_rels/workbook.xml.rels":declaration+`<Relationships xmlns="${packageRel}">${tabs.map((_,i)=>
+      `<Relationship Id="rId${i+1}" Type="${relational}/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join("")}
+      <Relationship Id="rId${tabs.length+1}" Type="${relational}/styles" Target="styles.xml"/></Relationships>`,
+    "xl/styles.xml":declaration+`<styleSheet xmlns="${xmlns}"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>
+      <font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill>
+      <fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF006185"/><bgColor indexed="64"/></patternFill></fill></fills>
+      <borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="2"><xf/><xf fontId="1" fillId="2" applyFont="1" applyFill="1"/></cellXfs>
+      <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`,
+  };
+  for (const [i,[,rows]] of tabs.entries()) files[`xl/worksheets/sheet${i+1}.xml`]=worksheet(rows);
+  return zipSync(Object.fromEntries(Object.entries(files).map(([name,value])=>[name,strToU8(value)])),{level:3});
+}
+
+export async function exportPeriod(db,specified) {
+  const period=monthCheck(specified);
+  const {items:batches}=await batchList(db,new URLSearchParams({period}));
+  if (!batches.length) throw new AppError("该期间没有已生成的结算批次");
+  const sums=[["销售","结算币种","订单数","原始应付","本期调整","本期应付","结转下月","状态","支付编号"]];
+  const lines=[["订单号","销售","行类型","订单类型","下单日","全额回款月","订单原币","计佣净额","费率","商品佣金","签约费","签约币种","退款冲减","结算金额","结算币种"]];
+  const products=[["订单号","销售","订单行ID","SKU","商品类别","数量","首包角色","折前金额","折扣","计佣净额","折扣来源","订单原币"]];
+  const exchange=[["结算月","销售","源币种","目标币种","汇率","100外币折人民币(源)","100外币折人民币(目标)","汇率日期","来源"]];
+  for (const b of batches) {
+    sums.push([b.staff_name,b.currency,b.order_count,b.original_amount,b.adjustment_amount,b.payable_amount,b.pending_offset,b.status,b.payment_ref]);
+    const detail=await batchDetail(db,b.batch_id);
+    for (const line of detail.lines) {
+      const d=readJson(line.detail);
+      lines.push([line.order_name,b.staff_name,line.line_kind,d.order_kind,line.order_date?chinaDate(line.order_date):"",line.paid_month,
+        d.source_currency,line.net_base_usd,line.rate,line.commission_usd,line.signing_fee,d.signing_fee_currency,d.refund_before_usd,line.amount,line.currency]);
+      for (const item of d.line_details||[]) products.push([line.order_name,b.staff_name,item.line_id,item.sku,item.category,item.qty,item.kit_role,
+        item.gross_usd,item.discount_usd,item.net_usd,item.discount_source,d.source_currency]);
+    }
+    for (const q of Object.values(readJson(b.fx_snapshot))) exchange.push([period,b.staff_name,q.source,q.target,q.rate,
+      q.source_cny_per_100,q.target_cny_per_100,q.rate_date,q.source_name]);
+  }
+  exchange.push([],["订单原币计佣，按订单头全额回款日期归属所选月。"],["已确认批次保留计算与汇率快照。"]);
+  return new Response(workbook([["销售汇总",sums],["订单明细",lines],["商品明细",products],["汇率与口径",exchange]]),{headers:{
+    "Content-Type":type+".sheet",
+    "Content-Disposition":"attachment; filename*=UTF-8''"+encodeURIComponent("CRM佣金结算_"+period+".xlsx"),
+    "Cache-Control":"private, no-store",
+  }});
+}

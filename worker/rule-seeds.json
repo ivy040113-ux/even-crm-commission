@@ -1,0 +1,446 @@
+{
+  "sku": [
+    [
+      "99990006",
+      "exact",
+      "备用框 Reserved Frame",
+      0,
+      "reserved_frame",
+      "首包按确认口径计入；Reorder 不计。4+6 计 6 / 4+11+1 计 11"
+    ],
+    [
+      "99990003",
+      "exact",
+      "赠品 Gift",
+      0,
+      "gift",
+      "仅 4+11+1 套装含 1，不计佣"
+    ],
+    [
+      "30510088",
+      "exact",
+      "Dummy Kit",
+      0,
+      "prop",
+      "陈列道具，不计佣"
+    ],
+    [
+      "30510054",
+      "exact",
+      "VM Display",
+      0,
+      "prop",
+      "陈列道具，不计佣"
+    ],
+    [
+      "B210K1OXXX",
+      "exact",
+      "Sizing Kit 试戴",
+      0,
+      "sizing_kit",
+      "试戴套，不计佣"
+    ],
+    [
+      "30510131",
+      "exact",
+      "折页",
+      0,
+      "prop",
+      "物料，不计佣"
+    ],
+    [
+      "30510134",
+      "exact",
+      "折页",
+      0,
+      "prop",
+      "物料，不计佣"
+    ],
+    [
+      "30130002",
+      "exact",
+      "G2 Poster 海报",
+      0,
+      "prop",
+      "待归类，默认不计佣入异常复核"
+    ],
+    [
+      "prefix:S200M1",
+      "prefix",
+      "眼镜 Even G2",
+      1,
+      "main",
+      "计佣主品（眼镜）"
+    ],
+    [
+      "prefix:S200P1",
+      "prefix",
+      "夹片 Clip & Pouch",
+      1,
+      "main",
+      "计佣主品（夹片）"
+    ],
+    [
+      "prefix:B210M1",
+      "prefix",
+      "戒指 R1",
+      1,
+      "main",
+      "计佣主品（戒指，含 M16/M18 变体）"
+    ],
+    [
+      "prefix:S200C1",
+      "prefix",
+      "G2 眼镜盒",
+      0,
+      "accessory",
+      "库存表：Even G2A/G2B Case，配件默认不计佣"
+    ],
+    [
+      "prefix:B210K1",
+      "prefix",
+      "试戴 Sizing Kit",
+      0,
+      "sizing_kit",
+      "道具，不计佣"
+    ],
+    [
+      "prefix:3051",
+      "prefix",
+      "陈列道具 3051",
+      0,
+      "prop",
+      "Dummy/VM/折页等，不计佣"
+    ],
+    [
+      "prefix:3013",
+      "prefix",
+      "海报/道具 3013",
+      0,
+      "prop",
+      "不计佣"
+    ],
+    [
+      "prefix:9999",
+      "prefix",
+      "备用框/赠品 9999",
+      0,
+      "reserved_frame",
+      "套装标记或剔除，不计佣"
+    ],
+    [
+      "prefix:1011",
+      "prefix",
+      "眼镜 Even G1",
+      1,
+      "main",
+      "库存表：Even G1 A/B，计佣主品（眼镜，费率沿用 G2 口径待确认）"
+    ],
+    [
+      "10110013",
+      "exact",
+      "G1 眼镜盒",
+      0,
+      "accessory",
+      "库存表：Even G1 Case，配件不计佣"
+    ],
+    [
+      "10210005",
+      "exact",
+      "夹片 Even G1",
+      1,
+      "main",
+      "库存表：Even G1 Clip A，计佣主品（夹片）"
+    ],
+    [
+      "10210006",
+      "exact",
+      "夹片 Even G1",
+      1,
+      "main",
+      "库存表：Even G1 Clip A，计佣主品（夹片）"
+    ],
+    [
+      "10210007",
+      "exact",
+      "夹片 Even G1",
+      1,
+      "main",
+      "库存表：Even G1 Clip A，计佣主品（夹片）"
+    ],
+    [
+      "10210020",
+      "exact",
+      "夹片 Even G1",
+      1,
+      "main",
+      "库存表：Even G1 Clip B，计佣主品（夹片）"
+    ],
+    [
+      "10210023",
+      "exact",
+      "夹片 Even G1",
+      1,
+      "main",
+      "库存表：Even G1 Clip B，计佣主品（夹片）"
+    ],
+    [
+      "10210025",
+      "exact",
+      "夹片包 Even G1",
+      1,
+      "main",
+      "库存表：Even G1 Clip Pouch，按夹片主品计佣（口径待确认）"
+    ],
+    [
+      "prefix:1021",
+      "prefix",
+      "陈列道具 1021",
+      0,
+      "prop",
+      "库存表：VM Stand/Logo Block/海报/Dummy Kit/Fitting Card 等，不计佣"
+    ],
+    [
+      "prefix:1020",
+      "prefix",
+      "陈列道具 1020",
+      0,
+      "prop",
+      "库存表：Graphic Panel/VM Display Accessories，不计佣"
+    ],
+    [
+      "10200016",
+      "exact",
+      "赠品（购物袋）",
+      0,
+      "gift",
+      "库存表：Even Gift - Shopping Bag - L，不计佣"
+    ],
+    [
+      "10200017",
+      "exact",
+      "赠品（清洁布）",
+      0,
+      "gift",
+      "库存表：Even Gift - Cleaning Cloth，不计佣"
+    ],
+    [
+      "prefix:2021",
+      "prefix",
+      "售后配件（数据线）",
+      0,
+      "accessory",
+      "库存表：数据线，不计佣"
+    ],
+    [
+      "prefix:2062",
+      "prefix",
+      "售后配件（鼻托支架）",
+      0,
+      "accessory",
+      "库存表：G2 A/B 鼻托支架，不计佣"
+    ],
+    [
+      "prefix:2071",
+      "prefix",
+      "售后配件（鼻托/镜腿脚套）",
+      0,
+      "accessory",
+      "库存表：鼻托托叶/镜腿脚套，不计佣"
+    ],
+    [
+      "prefix:3042",
+      "prefix",
+      "配件（数据线/眼镜布）",
+      0,
+      "accessory",
+      "库存表：数据线/眼镜布，不计佣"
+    ],
+    [
+      "30510041",
+      "exact",
+      "售后配件（G2 鼻托）",
+      0,
+      "accessory",
+      "库存表：Nose Pads (G2)，不计佣"
+    ],
+    [
+      "prefix:3011",
+      "prefix",
+      "包装物料（贴纸）",
+      0,
+      "material",
+      "库存表：彩盒/物流箱/认证贴纸，不计佣"
+    ],
+    [
+      "prefix:3012",
+      "prefix",
+      "包装物料（贴纸/说明书）",
+      0,
+      "material",
+      "库存表：型号贴纸/快速指引/保修卡/Brochure 等，不计佣"
+    ],
+    [
+      "prefix:3021",
+      "prefix",
+      "包装物料（彩盒/运输箱）",
+      0,
+      "material",
+      "库存表：彩盒/物流箱/运输箱，不计佣"
+    ],
+    [
+      "prefix:3030",
+      "prefix",
+      "包装物料（配件盒）",
+      0,
+      "material",
+      "库存表：G2 Case-配件盒，不计佣"
+    ],
+    [
+      "prefix:3031",
+      "prefix",
+      "包装物料（自粘袋）",
+      0,
+      "material",
+      "库存表：数据线 CPE 自粘袋，不计佣"
+    ],
+    [
+      "prefix:3036",
+      "prefix",
+      "包装物料（内托）",
+      0,
+      "material",
+      "库存表：彩盒内托/上托/线托，不计佣"
+    ],
+    [
+      "prefix:3037",
+      "prefix",
+      "包装物料（保护膜）",
+      0,
+      "material",
+      "库存表：硫酸纸保护膜，不计佣"
+    ],
+    [
+      "prefix:B210C1",
+      "prefix",
+      "R1 充电器",
+      0,
+      "accessory",
+      "库存表：Even R1 Charger，配件不计佣"
+    ],
+    [
+      "prefix:S200E5",
+      "prefix",
+      "G2 镜腿套",
+      0,
+      "accessory",
+      "库存表：Even G2 Temple Sleeves，配件不计佣"
+    ],
+    [
+      "99990004",
+      "exact",
+      "Display Unit 2.0 陈列道具",
+      0,
+      "prop",
+      "库存表：Display Unit 2.0，不计佣"
+    ]
+  ],
+  "staff": [
+    [
+      "Alex Kecha",
+      0.08,
+      0.08,
+      150,
+      "EUR",
+      ""
+    ],
+    [
+      "Ivan Blanco",
+      0.08,
+      0.08,
+      150,
+      "EUR",
+      ""
+    ],
+    [
+      "Adrien Pironet",
+      0.08,
+      0.08,
+      150,
+      "EUR",
+      ""
+    ],
+    [
+      "Kim Ravn",
+      0.08,
+      0.08,
+      150,
+      "EUR",
+      ""
+    ],
+    [
+      "Patrick Luthi",
+      0.08,
+      0.08,
+      150,
+      "EUR",
+      ""
+    ],
+    [
+      "Nathan Mooij",
+      0.08,
+      0.08,
+      150,
+      "EUR",
+      "合同至6月1日，已离职"
+    ],
+    [
+      "Gunter Wächtler",
+      0.08,
+      0.08,
+      0,
+      "USD",
+      ""
+    ],
+    [
+      "Bjorn Melhus",
+      0.07,
+      0.1,
+      150,
+      "EUR",
+      ""
+    ],
+    [
+      "Dante Caretti",
+      0.07,
+      0.1,
+      150,
+      "EUR",
+      ""
+    ],
+    [
+      "Michael Jentges",
+      0.08,
+      0.08,
+      150,
+      "EUR",
+      "已离职"
+    ],
+    [
+      "Paweł Palak",
+      0.08,
+      0.08,
+      150,
+      "EUR",
+      "2月已离职"
+    ],
+    [
+      "Eraz A",
+      0.05,
+      0.05,
+      0,
+      "USD",
+      "待绑定 CRM 销售顾问 ID"
+    ]
+  ]
+}

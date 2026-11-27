@@ -1,0 +1,390 @@
+import seeds from "./rule-seeds.json";
+import { AppError, chinaDate, condition, dateMs, fields, mapLimited, monthCheck, monthFilter, number, reference, references, relativeMonth } from "./crm.js";
+
+const paidStatuses = new Set(["paid","refunded","partially_refunded"]);
+const invalidKinds = new Set(["test_order","after_sales_order"]);
+const reviewTypes = new Set(["kit_review","missing_paid_at","unknown_sku"]);
+const g2 = ["S200M1XNAH","S200M1XNAZ","S200M1XNBH","S200M1XNBL"];
+const clips = ["S200P1XXAH","S200P1XXAZ","S200P1XXBH","S200P1XXBL"];
+const ring = ["B210M1AXXX","B210M1DXXX"];
+const brochures = ["30510131","30510134"];
+const kitSkus = new Set([...g2,...clips,...ring,...brochures,"B210K1OXXX","30510088","30510054","99990006","99990003"]);
+const originalCodes = {option_b5a984e0a86:"paid",option_5c8aca05eca:"partial",option_f6930531932:"cancelled"};
+const ciCodes = {option_6e504448bc4:"paid",option_6bd33fb011b:"partial",option_22aeac6ec92:"cancelled"};
+export const readJson = value => typeof value === "string" ? JSON.parse(value) : value;
+export const round = (n, digits=2) => Math.round((n + 1e-9) * 10 ** digits) / 10 ** digits;
+export const statement = (db,sql,...args)=>db.prepare(sql).bind(...args);
+export const all = async (db,sql,...args)=>(await statement(db,sql,...args).all()).results;
+export const one = (db,sql,...args)=>statement(db,sql,...args).first();
+export const run = (db,sql,...args)=>statement(db,sql,...args).run();
+const mapBy = (rows,key)=>new Map(rows.map(r=>[r[key],r]));
+const crmBy = rows=>new Map(rows.map(r=>[reference(r._id),r]));
+const month = value => value ? chinaDate(value).slice(0,7) : null;
+const nameKey = value => (value||"").normalize("NFKD").replace(/[\u0300-\u036f]/g,"").split(/[（(]/)[0].trim().toLowerCase().replace(/\s+/g," ");
+export const isExcluded = raw=>invalidKinds.has(raw.order_type)||(raw.financial_status_1||"").toLowerCase()==="voided";
+
+export function audit(db,actor,entity,id,action,data) {
+  return statement(db,"INSERT INTO audit(entity_type,entity_id,action,actor,detail,created_at) VALUES (?,?,?,?,?,?)",
+    entity,String(id),action,actor,JSON.stringify(data),Date.now());
+}
+
+async function rulesData(db, kind) {
+  return (await all(db,"SELECT id,data FROM rule WHERE kind=?",kind)).map(r=>({ ...readJson(r.data), rule_id:r.id }));
+}
+
+export async function directory(crm) {
+  const [staffRows,currencyRows] = await Promise.all([crm.all("sales_staff"),crm.all("currency")]);
+  return {
+    staff: staffRows.map(r=>({staff_id:reference(r._id),name:r.sales_agent||reference(r._id)})).sort((a,b)=>a.name.localeCompare(b.name)),
+    currencies: new Map(currencyRows.map(r=>[reference(r._id),r.iso_code])),
+  };
+}
+
+function skuRows(overrides) {
+  const map = new Map(seeds.sku.map(([sku_key,match_type,category,commissionable,kit_role,note])=>
+    [sku_key,{sku_key,match_type,category,commissionable,kit_role,note}]));
+  const frame = map.get("99990006");
+  if (frame) {
+    frame.commissionable=0;
+    frame.note="首包眼镜含 RF 并计佣；Reorder 不计佣";
+  }
+  for (const override of overrides) map.set(override.sku_key,{...map.get(override.sku_key),...override});
+  return [...map.values()];
+}
+
+function staffRules(staff, overrides) {
+  const ids = new Map(staff.map(s=>[nameKey(s.name),s.staff_id]));
+  const boundNames = new Set(overrides.filter(r=>!r.staff_id.startsWith("manual:")).map(r=>nameKey(r.staff_name)));
+  const rows = seeds.staff.flatMap(([staff_name,starter_rate,reorder_rate,signing_fee,settlement_currency,note])=>{
+    const staff_id=ids.get(nameKey(staff_name))||"manual:"+staff_name;
+    if (boundNames.has(nameKey(staff_name)) && staff_id.startsWith("manual:")) return [];
+    return [{rule_id:staff_id+":2020-01-01",staff_id,staff_name,starter_rate,reorder_rate,signing_fee,
+      signing_fee_currency:"EUR",settlement_currency,effective_from:"2020-01-01",effective_to:"",note}];
+  });
+  const map = new Map(rows.map(r=>[r.rule_id,r]));
+  for (const row of overrides) map.set(row.rule_id,row);
+  return [...map.values()].map(r=>({...r,crm_staff_name:staff.find(s=>s.staff_id===r.staff_id)?.name}));
+}
+
+export async function rules(crm,db) {
+  const [dir,customSkus,customStaff] = await Promise.all([directory(crm),rulesData(db,"sku"),rulesData(db,"staff")]);
+  const skus=skuRows(customSkus);
+  return {...dir,skus,staffRules:staffRules(dir.staff,customStaff),
+    exact:new Map(skus.filter(r=>r.match_type==="exact").map(r=>[r.sku_key,r])),
+    prefixes:skus.filter(r=>r.match_type==="prefix").sort((a,b)=>b.sku_key.length-a.sku_key.length)};
+}
+
+function classify(sku, r) {
+  return r.exact.get(sku)||r.prefixes.find(item=>sku.startsWith(item.sku_key.replace(/^prefix:/,"")))||null;
+}
+
+function kitType(lines) {
+  const qty=new Map();
+  for (const line of lines) qty.set(line.sku,(qty.get(line.sku)||0)+(line.qty||0));
+  const q=k=>qty.get(k)||0;
+  const common = [...g2,...clips,...ring].every(k=>q(k)===1) && q("B210K1OXXX")===2
+    && q("30510088")===1 && q("30510054")===1 && brochures.reduce((n,k)=>n+q(k),0)===1;
+  if (common && ![...qty].some(([k,v])=>v&&!kitSkus.has(k))) {
+    if (q("99990006")===6 && q("99990003")===0) return "4+6";
+    if (q("99990006")===11 && q("99990003")===1) return "4+11+1";
+  }
+  return "特殊首包";
+}
+
+function orderRow(raw, dir) {
+  const code=reference(raw.total_currency_fcy_1);
+  const currency=dir.currencies.get(code)||(/^[A-Z]{3}$/.test(code)?code:"");
+  return {
+    order_id:reference(raw._id), name:raw.name, order_name:raw.name,
+    customer_id:reference(raw.customer), email:raw.email, currency,
+    order_type:raw.order_type, financial_status:raw.financial_status_1,
+    source_updated_at:dateMs(raw._updatedAt), source_paid_at:dateMs(raw.paid_at),
+    paid_at:dateMs(raw.paid_at), created_at:dateMs(raw.created_time), total_fcy:number(raw.total_fcy),
+    total_usd:number(raw.total_usd), taxes_fcy:number(raw.taxes_fcy), shipping_fcy:number(raw.shipping_fcy),
+    discount_fcy:number(raw.discount_amount_fcy), discount_usd:number(raw.discount_amount_usd),
+  };
+}
+
+function orderLine(raw, discounts, currency) {
+  const ids=[...new Set(references(raw.lookup_8e2853ef075))];
+  const values=ids.map(id=>number(discounts.get(id)?.[currency==="USD"?"shop_money_amount":"presentment_money_amount"]));
+  const discount=values.some(x=>x===null)?null:values.reduce((a,b)=>a+b,0);
+  const qty=number(raw.lineitem_quantity);
+  const price=currency?number(raw[currency==="USD"?"lineitem_price_usd":"lineitem_price_fcy"]):null;
+  const gross=qty!==null&&price!==null?price*qty:null;
+  return {line_id:reference(raw._id),sku:String(raw.lineitem_sku||"").trim(),title:raw.lineitem_title,qty,
+    consultant_id:reference(raw.sales_consultant), has_discount:ids.length>0,
+    gross_order_currency:gross,discount_order_currency:discount,net_order_currency:gross!==null&&discount!==null?gross-discount:null};
+}
+
+function refundRow(raw, notes) {
+  const note=notes.get(reference(raw.lookup_1e244ada11f));
+  return {refund_id:reference(raw._id),order_id:reference(raw.order_no),sku:raw.sku,qty:number(raw.qty),
+    refund_amount:number(raw.refund_amount),description:raw.description,credit_note_id:reference(raw.lookup_1e244ada11f),
+    cn_no:note?.cn_no,cn_status:note?.status,created_at:dateMs(note?._createdAt)||dateMs(raw._createdAt)};
+}
+
+async function firstOrder(crm,id) {
+  if (!id) return "";
+  for (let offset=0;;offset+=15) {
+    const {items}=await crm.query("order",{select:["_id","created_time","order_type","financial_status_1"],size:15,offset,
+      conditions:[condition("order","customer",{_id:id})],
+      orderBy:[{field:"created_time",direction:"asc"},{field:"_id",direction:"asc"}]});
+    const first=items.find(r=>!isExcluded(r));
+    if (first||items.length<15) return reference(first?._id);
+  }
+}
+
+function paidInfo(order, reviews) {
+  const status=(order.financial_status||"").trim().toLowerCase();
+  const corrected=reviews.get("missing_paid_at");
+  if (!order.paid_at && corrected?.decision==="approved") order.paid_at=dateMs(corrected.resolution+"T00:00:00+08:00");
+  if (paidStatuses.has(status) && order.paid_at) return {payment_status:"paid",paid_at:order.paid_at,paid_month:month(order.paid_at),payment_source:"order_paid_at"};
+  if (paidStatuses.has(status)) return {payment_status:"review",paid_at:null,paid_month:null,payment_source:"missing_paid_at"};
+  return {payment_status:["partial","partially_paid"].includes(status)?"partial":"pending",paid_at:order.paid_at,paid_month:null,payment_source:"order_status"};
+}
+
+export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[], afterSales=[]) {
+  if (isExcluded({order_type:order.order_type,financial_status_1:order.financial_status})) return [];
+  const isFirst=order.order_id===firstId;
+  const order_kind=isFirst?"first":"reorder";
+  const kit_type=isFirst?kitType(lines):"";
+  const payment=paidInfo(order,reviews);
+  const issues=[];
+  const issue=(code,message)=>({code,message});
+  if (payment.payment_status==="review") issues.push(issue("missing_paid_at","已付订单缺最终回款日期"));
+  if (!order.customer_id) issues.push(issue("missing_customer","订单缺客户，无法判断首包"));
+  if (!order.currency) issues.push(issue("missing_currency","订单缺币种，无法确定计佣金额"));
+  if (kit_type==="特殊首包") issues.push(issue("kit_review","首次订单不符合 4+6 或 4+11+1 固定配置"));
+  if (!refunds.length && afterSales.some(x=>x.refund_status==="refunded"&&number(x.refund))) {
+    issues.push(issue("refund_unallocated","售后单已退款但缺 SKU 退款明细"));
+  }
+  const allocated=lines.some(l=>l.has_discount);
+  const header=(order.currency==="USD"?order.discount_usd:order.discount_fcy)||0;
+  const group=new Map();
+  const positive=lines.map(line=>{
+    const rule=classify(line.sku,r);
+    if (!rule && line.qty>0) issues.push(issue("unknown_sku",`未归类 SKU：${line.sku||"（空）"}`));
+    if (line.has_discount&&line.discount_order_currency===null) issues.push(issue("discount_missing","订单行关联的原币折扣无法读取"));
+    const included=rule&&(rule.commissionable||(isFirst&&line.sku==="99990006"&&rule.kit_role==="reserved_frame"));
+    if (included&&line.gross_order_currency===null) issues.push(issue("missing_line_amount","计佣商品缺原币单价或数量"));
+    return included?{line,rule}:null;
+  }).filter(Boolean);
+  const total=positive.reduce((n,item)=>n+Math.max(0,item.line.gross_order_currency||0),0);
+  for (const {line,rule} of positive) {
+    const gross=line.gross_order_currency||0;
+    const useHeader=!allocated&&header&&total>0&&gross>0;
+    const discount=useHeader?header*gross/total:line.discount_order_currency||0;
+    const net=Math.max(0,gross-discount);
+    if (line.discount_order_currency!==null) line.discount_order_currency=round(discount,6);
+    if (line.gross_order_currency!==null&&line.discount_order_currency!==null) line.net_order_currency=round(net,6);
+    const items=group.get(line.consultant_id)||[];
+    items.push({line_id:line.line_id,sku:line.sku,title:line.title,qty:line.qty,category:rule.category,kit_role:rule.kit_role,
+      currency:order.currency,gross_usd:round(gross,6),discount_usd:round(discount,6),net_usd:round(net,6),
+      discount_source:useHeader?"订单头折扣按计佣商品分摊":line.has_discount?"CRM 行级折扣":"无折扣"});
+    group.set(line.consultant_id,items);
+  }
+  if (!group.size) group.set("",[]);
+  const activeRefunds=refunds.filter(x=>["active","option_active"].includes(x.cn_status||"active"));
+  for (const refund of activeRefunds) {
+    if (refund.sku && refund.sku!=="SHIPPING" && !lines.some(l=>l.sku===refund.sku)) {
+      issues.push(issue("refund_unallocated",`退款 SKU ${refund.sku} 无原订单商品`));
+    }
+  }
+  const date=order.created_at?chinaDate(order.created_at):"9999-12-31";
+  return Array.from(group,([sid,items])=>{
+    const errors=[...issues];
+    const rule=r.staffRules.filter(x=>x.staff_id===sid&&x.effective_from<=date&&(!x.effective_to||x.effective_to>=date))
+      .sort((a,b)=>b.effective_from.localeCompare(a.effective_from))[0];
+    if (!sid && items.some(x=>x.gross_usd)) errors.push(issue("missing_staff","计佣商品行缺销售顾问"));
+    if (sid && !rule) errors.push(issue("missing_rate","销售未配置订单日期适用的佣金规则"));
+    if (!items.length) errors.push(issue("no_commissionable","无计佣主品"));
+    const exceptions=errors.filter(x=>!reviewTypes.has(x.code)||reviews.get(x.code)?.decision!=="approved");
+    const sum=key=>items.reduce((total,x)=>total+x[key],0);
+    const rate=rule?.[isFirst?"starter_rate":"reorder_rate"]??null;
+    const pre=round(sum("net_usd")*(rate||0),6);
+    const refundItems = activeRefunds.flatMap(refund=>{
+      const qty=positive.reduce((total,x)=>total+(x.line.sku===refund.sku?(x.line.qty||0):0),0);
+      if (!(qty>0&&refund.qty>0&&rate>0)) return [];
+      const base=items.reduce((total,item)=>total+(item.sku===refund.sku?item.net_usd*Math.min(qty,refund.qty)/qty:0),0);
+      if (!(base>0)) return [];
+      return [{key:refund.credit_note_id||refund.refund_id,at:refund.created_at,amount:base*rate}];
+    });
+    const refund=round(Math.min(pre,refundItems.reduce((n,x)=>n+x.amount,0)),6);
+    const fee=isFirst?(rule?.signing_fee||0):0;
+    const safeFee=fee*(pre?Math.max(0,Math.min(1,(pre-refund)/pre)):1);
+    const eligible=Number(payment.payment_status==="paid"&&!!payment.paid_month&&!exceptions.length&&(pre>0||fee>0));
+    const staff_name=r.staff.find(x=>x.staff_id===sid)?.name||rule?.staff_name||sid;
+    return {order_id:order.order_id,order_name:order.name,order_date:order.created_at,order_kind,kit_type,
+      source_updated_at:order.source_updated_at,source_paid_at:order.source_paid_at,
+      staff_id:sid,staff_name,currency:order.currency,settlement_currency:rule?.settlement_currency,
+      eligible,exceptions,rate,gross_base_usd:round(sum("gross_usd"),6),discount_usd:round(sum("discount_usd"),6),
+      net_base_usd:round(sum("net_usd"),6),pre_refund_commission_usd:pre,refund_before_usd:refund,
+      commission_usd:round(Math.max(0,pre-refund),6),signing_fee:fee,signing_fee_due:safeFee,
+      signing_fee_currency:rule?.signing_fee_currency,refund_items:refundItems,
+      detail:JSON.stringify({line_details:items,payment_source:payment.payment_source}),...payment};
+  });
+}
+
+export async function hydrate(crm,db,source,{customerNames=false}={}) {
+  if (!source.length) return [];
+  const ids=source.map(o=>reference(o._id));
+  const customers=[...new Set(source.map(o=>reference(o.customer)).filter(Boolean))];
+  const validCustomers=[...new Set(source.filter(o=>!isExcluded(o)).map(o=>reference(o.customer)).filter(Boolean))];
+  const [r,rawLines,firsts,reviewRows,refundsRaw,after,customersRaw] = await Promise.all([
+    rules(crm,db), crm.related("order_details","order",ids),
+    mapLimited(validCustomers,4,id=>firstOrder(crm,id)),
+    all(db,`SELECT id,data FROM rule WHERE kind='review' AND json_extract(data,'$.order_id') IN (${ids.map(()=>"?").join(",")})`,...ids),
+    crm.related("refund_details","order_no",ids),crm.related("after_sales_order","order",ids),
+    customerNames?crm.related("customer","_id",customers,{lookup:false}):[],
+  ]);
+  const [discountRows,notes]=await Promise.all([
+    crm.related("order_details_discount","_id",rawLines.flatMap(l=>references(l.lookup_8e2853ef075)),{lookup:false}),
+    crm.related("credit_note","_id",refundsRaw.map(x=>reference(x.lookup_1e244ada11f)),{lookup:false}),
+  ]);
+  const discounts=crmBy(discountRows), memo=crmBy(notes), people=crmBy(customersRaw);
+  const customerFirst=new Map(validCustomers.map((id,i)=>[id,firsts[i]]));
+  const review=reviewRows.map(x=>readJson(x.data));
+  return source.map(raw=>{
+    const order=orderRow(raw,r);
+    order.customer_name=people.get(order.customer_id)?.client_name;
+    const lines=rawLines.filter(l=>reference(l.order)===order.order_id).map(l=>orderLine(l,discounts,order.currency));
+    const relatedAfter=after.filter(x=>reference(x.order)===order.order_id);
+    const refunds=refundsRaw.filter(x=>reference(x.order_no)===order.order_id).map(x=>refundRow(x,memo));
+    const reviews=review.filter(x=>x.order_id===order.order_id);
+    const commissions=calculate(order,lines,customerFirst.get(order.customer_id),r,mapBy(reviews,"review_type"),refunds,relatedAfter);
+    return {order,lines,commissions,refunds,reviews,after_sales:relatedAfter.map(afterSale)};
+  });
+}
+
+export async function getOrders(crm,db,q, exceptions=false) {
+  const period=monthCheck(q.get("paid_month")||q.get("period"));
+  const search=(q.get("q")||"").trim().slice(0,150);
+  const page=Math.max(1,Math.min(100000,Number(q.get("page"))||1));
+  const size=12;
+  let conditions=monthFilter(q.get("paid_month")?"paid_at":"created_time",period);
+  let expression="1 AND 2";
+  if (search) {
+    conditions=[condition("order","name",search,"contains"),condition("order","email",search,"contains"),condition("order","_id",search)];
+    expression="1 OR 2 OR 3";
+  }
+  if (q.get("order_kind")==="test"||q.get("order_kind")==="after_sales") {
+    conditions.push(condition("order","order_type",q.get("order_kind")==="test"?"test_order":"after_sales_order"));
+    expression=`(${expression}) AND ${conditions.length}`;
+  }
+  const {items,total}=await crm.query("order",{size,offset:(page-1)*size,count:true,orderBy:[
+    {field:"created_time",direction:"desc"},{field:"_id",direction:"desc"}],conditions,expression});
+  const hydrated=await hydrate(crm,db,items,{customerNames:!exceptions});
+  let results=hydrated.flatMap(({order,commissions})=>commissions.length?commissions.map(c=>({...order,...c})):order);
+  if (exceptions) {
+    results=results.flatMap(row=>(row.exceptions||[]).map(exc=>({...row,...exc,status:"open"})));
+    if (q.get("type")) results=results.filter(row=>row.code===q.get("type"));
+  } else {
+    if (["first","reorder"].includes(q.get("order_kind"))) results=results.filter(row=>row.order_kind===q.get("order_kind"));
+    if (q.get("eligible")!==null) results=results.filter(row=>Number(row.eligible||0)===Number(q.get("eligible")));
+    if (q.get("staff_id")) results=results.filter(row=>row.staff_id===q.get("staff_id"));
+    if (q.get("exception")==="1") results=results.filter(row=>row.exceptions?.length);
+  }
+  return {items:results,total:total??(page-1)*size+items.length,page,size,source_count:items.length};
+}
+
+function paymentItem(r, commercial=false) {
+  return {invoice_id:reference(r._id),pi_no:r.pi_no,ci_no:r.ci_no,order_id:references(r.order)[0],
+    created_at:dateMs(r._createdAt),status:r.status,payment_status:(commercial?ciCodes:originalCodes)[r.status]||"pending"};
+}
+function afterSale(r) {
+  return {after_sales_id:reference(r._id),as_no:r.as_id,order_id:reference(r.order),description:r.description,
+    created_at:dateMs(r._createdAt),currency:r.currency_code,refund_amount:number(r.refund),refund_status:r.refund_status};
+}
+function creditNote(r) {
+  return {credit_note_id:reference(r._id),cn_no:r.cn_no,amount:number(r.amount),status:r.status,currency:r.currency_code,
+    created_at:dateMs(r._createdAt),updated_at:dateMs(r._updatedAt)};
+}
+
+export async function getOrder(crm,db,id) {
+  const {items}=await crm.query("order",{conditions:[condition("order","_id",id)],size:2});
+  if (!items.length) throw new AppError("订单不存在",404);
+  const [detail]=await hydrate(crm,db,items,{customerNames:true});
+  const [cis,pis,linked]=await Promise.all([
+    crm.related("commercial_invoice","order",[id]),
+    crm.query("payment_invoice",{conditions:[condition("payment_invoice","order",{_id:id},"contains")]}).then(x=>x.items)
+      .catch(error=>{ if (!error.message?.includes("k_ec_000015")) throw error; return []; }),
+    all(db,`SELECT b.*, j.data AS item FROM batch b JOIN job_item j ON j.job_id=b.job_id AND j.staff_id=b.staff_id
+      WHERE j.order_id=? AND j.eligible=1 ORDER BY b.period DESC`,id),
+  ]);
+  return {...detail,payment_invoices:pis.map(r=>paymentItem(r)),commercial_invoices:cis.map(r=>paymentItem(r,true)),
+    batches:linked.map(r=>({...readJson(r.data),batch_id:r.batch_id,period:r.period,status:r.status,currency:r.currency,
+      amount:readJson(r.item).settlement_amount,line_kind:"original"}))};
+}
+
+export async function receipts(crm,kind,page) {
+  const offset=(page-1)*50, orderBy=[{field:"_createdAt",direction:"desc"}];
+  if (kind==="payments") {
+    const {items,total}=await crm.query("payment_invoice",{size:50,offset,count:true,orderBy});
+    const rows=items.map(r=>paymentItem(r));
+    const names=crmBy(await crm.related("order","_id",rows.map(x=>x.order_id),{lookup:false,select:["_id","name"]}));
+    return {items:rows.map(r=>({...r,order_name:names.get(r.order_id)?.name})),status_options:{},total,page,size:50};
+  }
+  const [sales,notes]=await Promise.all([crm.query("after_sales_order",{size:50,offset,count:true,orderBy}),
+    crm.query("credit_note",{size:50,offset,count:true,orderBy})]);
+  const rows=sales.items.map(afterSale);
+  const names=crmBy(await crm.related("order","_id",rows.map(x=>x.order_id),{lookup:false,select:["_id","name"]}));
+  return {items:rows.map(r=>({...r,order_name:names.get(r.order_id)?.name})),credit_notes:notes.items.map(creditNote),
+    total:Math.max(sales.total||0,notes.total||0),page,size:50};
+}
+
+export async function fxRows(db,period=null) {
+  return (await rulesData(db,"fx")).filter(r=>!period||r.period===period).sort((a,b)=>b.period.localeCompare(a.period)||a.currency.localeCompare(b.currency));
+}
+
+export function exchange(quotes,source,target,value) {
+  if (!value) return {amount:0,quote:null};
+  if (source===target) return {amount:round(value),quote:{source,target,rate:1,source_name:"同币种"}};
+  const input=quotes.get(source), output=quotes.get(target);
+  if (!input||!output) throw new AppError(`缺少月度汇率：${[source,target].filter(c=>!quotes.has(c)).join("、")}`);
+  const rate=input.quote_cny/output.quote_cny;
+  return {amount:round(value*rate),quote:{source,target,rate,source_cny_per_100:input.quote_cny,
+    target_cny_per_100:output.quote_cny,rate_date:output.rate_date,source_name:output.source_name}};
+}
+
+export async function saveRule(db,crm,actor,kind,data) {
+  let id, value;
+  if (kind==="staff") {
+    const {staff_id,staff_name,effective_from,effective_to,starter_rate,reorder_rate,signing_fee,
+      signing_fee_currency,settlement_currency,note,original_staff_id}=data;
+    if (!staff_id||!staff_name||!/^\d{4}-\d{2}-\d{2}$/.test(effective_from||"")
+       ||(effective_to&&effective_to<effective_from)||![starter_rate,reorder_rate].every(v=>Number.isFinite(v)&&v>=0&&v<=1)
+       ||!Number.isFinite(signing_fee)||signing_fee<0||![signing_fee_currency,settlement_currency].every(v=>/^[A-Z]{3}$/.test(v||""))) {
+      throw new AppError("请核对人员规则、日期、费率和币种");
+    }
+    if (original_staff_id&&original_staff_id!==staff_id&&!original_staff_id.startsWith("manual:")) throw new AppError("已绑定人员请新增规则");
+    id=staff_id+":"+effective_from;
+    value={staff_id,staff_name,effective_from,effective_to,starter_rate,reorder_rate,signing_fee,signing_fee_currency,settlement_currency,note};
+  } else if (kind==="fx") {
+    const period=monthCheck(data.period);
+    const currency=String(data.currency||"").trim().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(currency)||!(data.quote_cny>0)||!Number.isFinite(data.quote_cny)
+      ||!data.rate_date?.startsWith(relativeMonth(period,-1)+"-")||!data.source_name) throw new AppError("请核对上月汇率日期、币种、报价和来源");
+    id=period+":"+currency;
+    value={period,currency,quote_cny:data.quote_cny,rate_date:data.rate_date,source_name:data.source_name};
+  } else if (kind==="sku") {
+    const current=(await rules(crm,db)).skus.find(x=>x.sku_key===data.sku_key);
+    if (!current) throw new AppError("SKU 规则不存在");
+    id=current.sku_key;
+    value={...current,commissionable:data.commissionable?1:0};
+  } else if (kind==="review") {
+    if (!data.order_id||!reviewTypes.has(data.code)||!["resolve","ignore"].includes(data.action)||!data.note?.trim()) {
+      throw new AppError("请选择复核结论并填写备注");
+    }
+    if (data.code==="missing_paid_at"&&data.action==="resolve"&&!/^\d{4}-\d{2}-\d{2}$/.test(data.resolution||"")) {
+      throw new AppError("请录入最终回款日期");
+    }
+    id=data.order_id+":"+data.code;
+    value={order_id:data.order_id,review_type:data.code,decision:data.action==="resolve"?"approved":"rejected",
+      resolution:data.resolution,note:data.note,reviewed_by:actor,reviewed_at:Date.now()};
+  } else throw new AppError("规则类型无效");
+  await db.batch([statement(db,`INSERT INTO rule(kind,id,data) VALUES(?,?,?)
+     ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data`,kind,id,JSON.stringify(value)),
+    audit(db,actor,kind,id,"save",value)]);
+  return {ok:true};
+}
