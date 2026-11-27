@@ -1,12 +1,31 @@
 import assets from "site-assets";
-import { AppError, configured, currentMonth, makeCRM, monthCheck, relativeMonth } from "./crm.js";
-import { all, directory, fxRows, getOrder, getOrders, receipts, rules, saveRule } from "./finance.js";
+import { AppError, configured, currentMonth, makeCRM, monthCheck, monthFilter, relativeMonth } from "./crm.js";
+import { all, directory, fxRows, getOrder, getOrders, one, receipts, rules, saveRule } from "./finance.js";
 import { batchAction, batchDetail, batchList, listAdjustments, manualAdjustment, overview, startJob, stepJob } from "./settlements.js";
 import { exportPeriod } from "./excel.js";
 
 const json = (body,status=200)=>Response.json(body,{status,headers:{"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}});
 const contentTypes={"/":"text/html; charset=utf-8","/app.js":"application/javascript; charset=utf-8","/styles.css":"text/css; charset=utf-8"};
 const staticNames={"/":"index.html","/app.js":"app.js","/styles.css":"styles.css"};
+
+// Sites protects this deployment with owner-only access. The probe also works
+// with a Sites service credential and never returns any CRM rows or counts.
+async function readiness(env) {
+  if (!env.DB) return json({ready:false,database:"unavailable"},503);
+  try {
+    const crm=makeCRM(env,{fresh:true});
+    const [staff,orders]=await Promise.all([
+      crm.query("sales_staff",{select:["_id"],size:1}),
+      crm.query("order",{select:["_id"],size:1,conditions:monthFilter("created_time",currentMonth())}),
+      one(env.DB,"SELECT count(*) AS count FROM batch"),
+    ]);
+    return json({ready:true,database:"ready",crm:"connected",has_staff:staff.items.length>0,has_current_orders:orders.items.length>0});
+  } catch (error) {
+    if (error instanceof AppError) return json({ready:false,error:error.message},error.status);
+    console.error("CRM readiness check failed",error?.name);
+    return json({ready:false,error:"站点连接检查失败"},503);
+  }
+}
 
 async function get(crm,db,url,env) {
   const {pathname:path,searchParams:q}=url;
@@ -59,6 +78,7 @@ export default {
   async fetch(request,env) {
     const url=new URL(request.url);
     const {pathname:path}=url;
+    if (request.method==="GET"&&path==="/healthz") return readiness(env);
     if (request.method==="GET"&&Object.hasOwn(staticNames,path)) {
       return new Response(assets[staticNames[path]],{headers:{"Content-Type":contentTypes[path],"Cache-Control":"private, no-store",
         "X-Content-Type-Options":"nosniff",

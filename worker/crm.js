@@ -92,10 +92,35 @@ export async function mapLimited(items, size, fn) {
 }
 
 async function fetchJson(url, headers, body) {
-  const resp = await fetch(url, {method:"POST",headers:{"Content-Type":"application/json",...headers},
-    body: JSON.stringify(body), signal:AbortSignal.timeout(12000), redirect:"error"});
-  if (!resp.ok) throw new AppError(`飞书 CRM 请求失败 (HTTP ${resp.status})`,502);
-  return resp.json();
+  const stage = url.endsWith("/appToken") ? "authorization" : "records";
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const resp = await fetch(url, {method:"POST",headers:{"Content-Type":"application/json",...headers},
+      body:JSON.stringify(body),signal:controller.signal,redirect:"error"});
+    if (!resp.ok) throw new AppError(`飞书 CRM 请求失败 (HTTP ${resp.status})`,502);
+    try {
+      return await resp.json();
+    } catch (error) {
+      if (controller.signal.aborted) throw error;
+      console.error("CRM returned an invalid response",stage);
+      throw new AppError("飞书 CRM 返回了无法解析的响应",502);
+    }
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    if (controller.signal.aborted) {
+      console.error("CRM upstream timeout",stage);
+      throw new AppError("飞书 CRM 响应超时，请稍后刷新",502);
+    }
+    const message = String(error?.message || "");
+    const detail = message
+      .replace(/(?:https?:\/\/\S+|[\da-f]{18,}|c_[\da-f]{12,})/gi,"[redacted]")
+      .replace(/[\n\r]/g," ").slice(0,140);
+    console.error("CRM upstream transport failed",stage,error?.name,detail);
+    throw new AppError("站点无法连接飞书 CRM，请稍后刷新",502);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function configured(env) {

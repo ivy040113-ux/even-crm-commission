@@ -486,5 +486,8 @@ $("#exceptionSearch").addEventListener("keydown",e=>{if(e.key==="Enter"){state.e
 
 (async function init(){
   $("#exceptionType").innerHTML = `<option value="">全部异常类型</option>` + Object.entries(EXCEPTIONS).map(([k,v])=>`<option value="${k}">${v}</option>`).join("");
-  await guard(async()=>{await loadHealth();await loadMeta();await activate(location.hash.slice(1) in TITLES?location.hash.slice(1):"dashboard");});
+  state.period = new Date(Date.now()+8*3600000).toISOString().slice(0,7);
+  $("#globalPeriod").value = state.period;
+  await Promise.all([guard(loadHealth),guard(loadMeta)]);
+  await guard(()=>activate(location.hash.slice(1) in TITLES?location.hash.slice(1):"dashboard"));
 })();

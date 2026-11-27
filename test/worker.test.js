@@ -52,6 +52,7 @@ for (const r of example.order) example.order_details.push({_id:"l-"+r._id,order:
 function output(data) {return Response.json({code:0,data});}
 function readValue(v) {return v && typeof v==="object"&&!Array.isArray(v)?v._id:v;}
 async function dummyFetch(url,options) {
+  assert.ok(options.signal instanceof AbortSignal);
   const endpoint=new URL(url);
   assert.equal(endpoint.hostname,"ae-openapi.feishu.cn");
   const body=JSON.parse(options.body);
@@ -92,7 +93,9 @@ async function dummyFetch(url,options) {
 
 test("private Worker reads CRM directly and persists only settlement records",async()=>{
   const oldFetch=globalThis.fetch;
+  const oldTimeout=AbortSignal.timeout;
   globalThis.fetch=dummyFetch;
+  AbortSignal.timeout=undefined;
   try {
     const env={DB:sqlite(),CRM_CLIENT_ID:"only-test-id",CRM_CLIENT_SECRET:"only-test-secret"};
     const origin="https://unit.invalid";
@@ -107,6 +110,9 @@ test("private Worker reads CRM directly and persists only settlement records",as
       return result;
     };
     assert.equal((await fetchSite("/api/finance/orders?period=2026-11",null,false)).status,401);
+    const readiness=await fetchSite("/healthz");
+    assert.equal(readiness.status,200);
+    assert.deepEqual(Object.keys(await readiness.json()).sort(),["crm","database","has_current_orders","has_staff","ready"]);
     assert.match(await (await fetchSite("/")).text(), /财务工作台/);
     const staff=await get("/api/finance/meta");
     assert.ok(staff.staff.some(person=>person.staff_id==="s"));
@@ -144,5 +150,5 @@ test("private Worker reads CRM directly and persists only settlement records",as
     assert.equal((await get(path+"/action",{action:"confirm"})).status,"confirmed");
     assert.equal((await get(path+"/action",{action:"lock"})).status,"locked");
     assert.equal((await get(path+"/action",{action:"pay",payment_ref:"local-test-record"})).status,"paid");
-  } finally {globalThis.fetch=oldFetch;}
+  } finally {globalThis.fetch=oldFetch;AbortSignal.timeout=oldTimeout;}
 });
