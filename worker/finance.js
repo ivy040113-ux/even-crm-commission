@@ -1,4 +1,5 @@
 import seeds from "./rule-seeds.json";
+import { orderScope } from "./order-scope.js";
 import { AppError, chinaDate, condition, dateMs, fields, mapLimited, monthCheck, monthFilter, number, reference, references, relativeMonth } from "./crm.js";
 
 const paidStatuses = new Set(["paid","refunded","partially_refunded"]);
@@ -53,17 +54,77 @@ function skuRows(overrides) {
 }
 
 function staffRules(staff, overrides) {
-  const ids = new Map(staff.map(s=>[nameKey(s.name),s.staff_id]));
+  const ids = new Map();
+  for (const s of staff) {
+    const key=nameKey(s.name);
+    ids.set(key,ids.has(key)?null:s.staff_id);
+  }
+  const boundIds = new Set(overrides.filter(r=>!r.staff_id.startsWith("manual:")).map(r=>r.staff_id));
   const boundNames = new Set(overrides.filter(r=>!r.staff_id.startsWith("manual:")).map(r=>nameKey(r.staff_name)));
   const rows = seeds.staff.flatMap(([staff_name,starter_rate,reorder_rate,signing_fee,settlement_currency,note])=>{
     const staff_id=ids.get(nameKey(staff_name))||"manual:"+staff_name;
-    if (boundNames.has(nameKey(staff_name)) && staff_id.startsWith("manual:")) return [];
+    if (boundIds.has(staff_id)||(boundNames.has(nameKey(staff_name)) && staff_id.startsWith("manual:"))) return [];
     return [{rule_id:staff_id+":2020-01-01",staff_id,staff_name,starter_rate,reorder_rate,signing_fee,
       signing_fee_currency:"EUR",settlement_currency,effective_from:"2020-01-01",effective_to:"",note}];
   });
   const map = new Map(rows.map(r=>[r.rule_id,r]));
   for (const row of overrides) map.set(row.rule_id,row);
-  return [...map.values()].map(r=>({...r,crm_staff_name:staff.find(s=>s.staff_id===r.staff_id)?.name}));
+  const saved = new Set(overrides.map(r=>r.rule_id));
+  return [...map.values()].map(r=>({...r,configured:saved.has(r.rule_id)&&!r.staff_id.startsWith("manual:"),
+    crm_staff_name:staff.find(s=>s.staff_id===r.staff_id)?.name}));
+}
+
+export async function presetCoverage(crm,db) {
+  const [directoryData,configured]=await Promise.all([directory(crm),configuredPeople(db)]);
+  const configuredIds=new Set(configured.map(r=>r.staff_id));
+  return seeds.staff.map(([name])=>{
+    const matches=directoryData.staff.filter(r=>nameKey(r.name)===nameKey(name));
+    const staff=matches.length===1?matches[0]:null;
+    return {name,crm:staff?"matched":matches.length?"ambiguous":"unmatched",configured:!!staff&&configuredIds.has(staff.staff_id)};
+  });
+}
+
+export const staffRevisionSQL = "SELECT coalesce(max(id),0) AS rev FROM audit WHERE entity_type='staff' AND action='save'";
+export const staffRevision = async db=>(await one(db,staffRevisionSQL)).rev;
+const storedStaff = "kind='staff' AND json_extract(data,'$.staff_id') NOT LIKE 'manual:%'";
+
+export async function configuredPeople(db) {
+  const rows=await all(db,`SELECT json_extract(data,'$.staff_id') AS staff_id,json_extract(data,'$.staff_name') AS name
+    FROM rule r WHERE ${storedStaff} AND NOT EXISTS(SELECT 1 FROM rule newer WHERE newer.kind='staff'
+      AND json_extract(newer.data,'$.staff_id')=json_extract(r.data,'$.staff_id')
+      AND json_extract(newer.data,'$.effective_from')>json_extract(r.data,'$.effective_from')) ORDER BY name`);
+  return rows;
+}
+
+// The newest version on the order date owns that date, including after it expires.
+// The expressions are supplied by internal SQL call sites.
+export function applicableStaff(sid,date) {
+  const day=`date((${date})/1000.0,'unixepoch','+8 hours')`;
+  return `coalesce((SELECT (coalesce(json_extract(r.data,'$.effective_to'),'')=''
+      OR json_extract(r.data,'$.effective_to')>=${day}) FROM rule r
+    WHERE r.kind='staff' AND json_extract(r.data,'$.staff_id')=${sid}
+      AND json_extract(r.data,'$.staff_id') NOT LIKE 'manual:%'
+      AND json_extract(r.data,'$.effective_from')<=${day}
+    ORDER BY json_extract(r.data,'$.effective_from') DESC LIMIT 1),0)`;
+}
+
+export const visibleBatch = `EXISTS(SELECT 1 FROM rule sr WHERE sr.kind='staff'
+  AND json_extract(sr.data,'$.staff_id')=b.staff_id) AND NOT EXISTS(
+  SELECT 1 FROM job_item items WHERE items.job_id=b.job_id AND items.staff_id=b.staff_id AND items.eligible=1
+    AND NOT ${applicableStaff("items.staff_id","json_extract(items.data,'$.order_date')")})`;
+
+export const visibleAdjustment = applicableStaff("a.staff_id",`coalesce(json_extract(a.data,'$.order_date'),
+  (SELECT json_extract(j.data,'$.order_date') FROM job_item j JOIN batch b ON b.job_id=j.job_id AND b.staff_id=j.staff_id
+     WHERE j.order_id=a.order_id AND j.staff_id=a.staff_id AND j.eligible=1 ORDER BY b.period DESC LIMIT 1),
+  (SELECT p.order_date FROM preview_order p JOIN preview_item i ON i.period=p.period AND i.order_id=p.order_id
+     WHERE p.order_id=a.order_id AND i.staff_id=a.staff_id LIMIT 1))`);
+
+export function staffRuleAt(versions,sid,createdAt) {
+  if (!sid||!createdAt) return null;
+  const day=chinaDate(createdAt);
+  const latest=versions.filter(r=>r.configured&&r.staff_id===sid&&r.effective_from<=day)
+    .sort((a,b)=>b.effective_from.localeCompare(a.effective_from))[0];
+  return latest&&(!latest.effective_to||latest.effective_to>=day)?latest:null;
 }
 
 export async function rules(crm,db) {
@@ -161,12 +222,16 @@ export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[
   const allocated=lines.some(l=>l.has_discount);
   const header=(order.currency==="USD"?order.discount_usd:order.discount_fcy)||0;
   const group=new Map();
+  const lineIssues=new Map();
   const positive=lines.map(line=>{
+    if (line.consultant_id&&!group.has(line.consultant_id)) group.set(line.consultant_id,[]);
+    const local=lineIssues.get(line.consultant_id)||[];
+    lineIssues.set(line.consultant_id,local);
     const rule=classify(line.sku,r);
-    if (!rule && line.qty>0) issues.push(issue("unknown_sku",`未归类 SKU：${line.sku||"（空）"}`));
-    if (line.has_discount&&line.discount_order_currency===null) issues.push(issue("discount_missing","订单行关联的原币折扣无法读取"));
+    if (!rule && line.qty>0) local.push(issue("unknown_sku",`未归类 SKU：${line.sku||"（空）"}`));
+    if (line.has_discount&&line.discount_order_currency===null) local.push(issue("discount_missing","订单行关联的原币折扣无法读取"));
     const included=rule&&(rule.commissionable||(isFirst&&line.sku==="99990006"&&rule.kit_role==="reserved_frame"));
-    if (included&&line.gross_order_currency===null) issues.push(issue("missing_line_amount","计佣商品缺原币单价或数量"));
+    if (included&&line.gross_order_currency===null) local.push(issue("missing_line_amount","计佣商品缺原币单价或数量"));
     return included?{line,rule}:null;
   }).filter(Boolean);
   const total=positive.reduce((n,item)=>n+Math.max(0,item.line.gross_order_currency||0),0);
@@ -190,11 +255,9 @@ export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[
       issues.push(issue("refund_unallocated",`退款 SKU ${refund.sku} 无原订单商品`));
     }
   }
-  const date=order.created_at?chinaDate(order.created_at):"9999-12-31";
   return Array.from(group,([sid,items])=>{
-    const errors=[...issues];
-    const rule=r.staffRules.filter(x=>x.staff_id===sid&&x.effective_from<=date&&(!x.effective_to||x.effective_to>=date))
-      .sort((a,b)=>b.effective_from.localeCompare(a.effective_from))[0];
+    const errors=[...issues,...(lineIssues.get(sid)||[])];
+    const rule=staffRuleAt(r.staffRules,sid,order.created_at);
     if (!sid && items.some(x=>x.gross_usd)) errors.push(issue("missing_staff","计佣商品行缺销售顾问"));
     if (sid && !rule) errors.push(issue("missing_rate","销售未配置订单日期适用的佣金规则"));
     if (!items.length) errors.push(issue("no_commissionable","无计佣主品"));
@@ -210,14 +273,14 @@ export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[
       return [{key:refund.credit_note_id||refund.refund_id,at:refund.created_at,amount:base*rate}];
     });
     const refund=round(Math.min(pre,refundItems.reduce((n,x)=>n+x.amount,0)),6);
-    const fee=isFirst?(rule?.signing_fee||0):0;
+    const fee=isFirst&&items.length?(rule?.signing_fee||0):0;
     const safeFee=fee*(pre?Math.max(0,Math.min(1,(pre-refund)/pre)):1);
     const eligible=Number(payment.payment_status==="paid"&&!!payment.paid_month&&!exceptions.length&&(pre>0||fee>0));
     const staff_name=r.staff.find(x=>x.staff_id===sid)?.name||rule?.staff_name||sid;
     return {order_id:order.order_id,order_name:order.name,order_date:order.created_at,order_kind,kit_type,
       source_updated_at:order.source_updated_at,source_paid_at:order.source_paid_at,
       staff_id:sid,staff_name,currency:order.currency,settlement_currency:rule?.settlement_currency,
-      eligible,exceptions,rate,gross_base_usd:round(sum("gross_usd"),6),discount_usd:round(sum("discount_usd"),6),
+      eligible,exceptions,rate,rule_id:rule?.rule_id??null,gross_base_usd:round(sum("gross_usd"),6),discount_usd:round(sum("discount_usd"),6),
       net_base_usd:round(sum("net_usd"),6),pre_refund_commission_usd:pre,refund_before_usd:refund,
       commission_usd:round(Math.max(0,pre-refund),6),signing_fee:fee,signing_fee_due:safeFee,
       signing_fee_currency:rule?.signing_fee_currency,refund_items:refundItems,
@@ -279,30 +342,65 @@ export async function hydrate(crm,db,source,{customerNames=false,preview=false}=
   });
 }
 
+export async function orderIndex(crm,db,source) {
+  const headers=source.filter(r=>!isExcluded(r));
+  const ids=headers.map(r=>reference(r._id));
+  if (!ids.length) return [];
+  const customers=[...new Set(headers.map(r=>reference(r.customer)).filter(Boolean))];
+  const [lines,first]=await Promise.all([
+    crm.related("order_details","order",ids,{select:["_id","order","sales_consultant"]}),
+    firstOrdersForPreview(crm,db,customers),
+  ]);
+  const firstByCustomer=new Map(customers.map((id,i)=>[id,first[i]]));
+  return headers.map(raw=>{
+    const id=reference(raw._id), customer=reference(raw.customer);
+    const assigned=lines.filter(l=>reference(l.order)===id);
+    return {
+      order:{order_id:id,order_name:raw.name,customer_id:customer,paid_at:dateMs(raw.paid_at),
+        order_date:dateMs(raw.created_time),kind:id===firstByCustomer.get(customer)?"first":"reorder",issues:[]},
+      items:[...new Set(assigned.map(l=>reference(l.sales_consultant)).filter(Boolean))]
+        .map(staff_id=>({order_id:id,staff_id,eligible:0,data:{}})),
+      links:assigned.map(l=>({kind:"order_details",source_id:reference(l._id),order_id:id})),
+    };
+  });
+}
+
 export async function getOrders(crm,db,q) {
-  const period=monthCheck(q.get("paid_month")||q.get("period"));
-  const search=(q.get("q")||"").trim().slice(0,150);
-  const page=Math.max(1,Math.min(100000,Number(q.get("page"))||1));
-  const size=12;
-  let conditions=monthFilter(q.get("paid_month")?"paid_at":"created_time",period);
-  let expression="1 AND 2";
-  if (search) {
-    conditions=[condition("order","name",search,"contains"),condition("order","email",search,"contains"),condition("order","_id",search)];
-    expression="1 OR 2 OR 3";
+  const period=monthCheck(q.get("period"));
+  const scope=await orderScope(period,Object.fromEntries(q));
+  const size=12, requested=Math.max(1,Number.parseInt(q.get("page"),10)||1);
+  if (!(await configuredPeople(db)).length) return {items:[],total:0,pages:0,page:1,size,phase:"ready"};
+  const index=await one(db,"SELECT phase,error FROM preview_month WHERE period=?",scope.id);
+  if (!index||index.phase==="scan"||index.phase==="work") {
+    return {items:[],page:1,size,pages:null,total:null,phase:index?.phase||"scan",error:index?.error??null};
   }
-  if (q.get("order_kind")==="test"||q.get("order_kind")==="after_sales") {
-    conditions.push(condition("order","order_type",q.get("order_kind")==="test"?"test_order":"after_sales_order"));
-    expression=`(${expression}) AND ${conditions.length}`;
+  const staff=q.get("staff_id")||"", kind=q.get("order_kind")||"";
+  const base=`FROM preview_order p WHERE p.period=? AND (?='' OR p.kind=?)
+    AND EXISTS(SELECT 1 FROM preview_item i WHERE i.period=p.period AND i.order_id=p.order_id
+      AND (?='' OR i.staff_id=?) AND ${applicableStaff("i.staff_id","p.order_date")})`;
+  const params=[scope.id,kind,kind,staff,staff];
+  const {n:total}=await one(db,"SELECT count(*) AS n "+base,...params);
+  const pages=Math.ceil(total/size), page=Math.max(1,Math.min(requested,pages));
+  const matches=await all(db,"SELECT p.order_id "+base+" ORDER BY p.order_date DESC,p.order_id DESC LIMIT ? OFFSET ?",...params,size,(page-1)*size);
+  const ids=matches.map(r=>r.order_id);
+  const headers=await crm.related("order","_id",ids,{lookup:false});
+  const hydrated=await hydrate(crm,db,headers,{preview:true});
+  const byId=new Map(hydrated.map(({order,commissions})=>[order.order_id,{...order,commissions:commissions
+    .filter(c=>c.rule_id&&(!staff||c.staff_id===staff))}]));
+  const changed=ids.filter(id=>!byId.get(id)?.commissions.some(c=>!kind||c.order_kind===kind));
+  if (changed.length) {
+    await db.batch([
+      statement(db,`INSERT OR IGNORE INTO preview_queue(period,order_id) SELECT ?,value FROM json_each(?)`,scope.id,JSON.stringify(changed)),
+      statement(db,"UPDATE preview_month SET phase='work' WHERE period=?",scope.id),
+    ]);
+    return {items:[],total:null,pages:null,page,size,phase:"work"};
   }
-  const {items,total}=await crm.query("order",{size,offset:(page-1)*size,count:true,orderBy:[
-    {field:"created_time",direction:"desc"},{field:"_id",direction:"desc"}],conditions,expression});
-  const hydrated=await hydrate(crm,db,items,{customerNames:true});
-  let results=hydrated.flatMap(({order,commissions})=>commissions.length?commissions.map(c=>({...order,...c})):order);
-  if (["first","reorder"].includes(q.get("order_kind"))) results=results.filter(row=>row.order_kind===q.get("order_kind"));
-  if (q.get("eligible")!==null) results=results.filter(row=>Number(row.eligible||0)===Number(q.get("eligible")));
-  if (q.get("staff_id")) results=results.filter(row=>row.staff_id===q.get("staff_id"));
-  if (q.get("exception")==="1") results=results.filter(row=>row.exceptions?.length);
-  return {items:results,total:total??(page-1)*size+items.length,page,size,source_count:items.length};
+  return {items:ids.map(id=>byId.get(id)).filter(r=>r?.commissions.length).map(r=>({
+    order_id:r.order_id,order_name:r.order_name,order_type:r.order_type,paid_at:r.paid_at,
+    commissions:r.commissions.map(c=>({order_kind:c.order_kind,staff_id:c.staff_id,staff_name:c.staff_name,currency:c.currency,
+      commission_usd:c.commission_usd,signing_fee:c.signing_fee,signing_fee_currency:c.signing_fee_currency,
+      eligible:c.eligible,payment_status:c.payment_status,paid_month:c.paid_month})),
+  })),total,pages,page,size,phase:"ready"};
 }
 
 function paymentItem(r, commercial=false) {
@@ -318,36 +416,77 @@ function creditNote(r) {
     created_at:dateMs(r._createdAt),updated_at:dateMs(r._updatedAt)};
 }
 
+export async function orderInvoices(crm,id) {
+  const paymentInvoices=async()=>{
+    try {
+      return (await crm.query("payment_invoice",{conditions:[condition("payment_invoice","order",{_id:id},"contains")]})).items;
+    } catch (error) {
+      if (!(error instanceof AppError)||!error.message.includes("k_ec_000015")) throw error;
+      return crm.related("payment_invoice","order",[id]);
+    }
+  };
+  const [payment,commercial]=await Promise.allSettled([
+    paymentInvoices(),
+    crm.related("commercial_invoice","order",[id]),
+  ]);
+  return {
+    payment_invoices:payment.status==="fulfilled"?payment.value.map(r=>paymentItem(r)):[],
+    commercial_invoices:commercial.status==="fulfilled"?commercial.value.map(r=>paymentItem(r,true)):[],
+    unavailable:[...(payment.status==="rejected"?["PI"]:[]),...(commercial.status==="rejected"?["CI"]:[])],
+  };
+}
+
 export async function getOrder(crm,db,id,{includeInvoices=true}={}) {
   const {items}=await crm.query("order",{conditions:[condition("order","_id",id)],size:2});
   if (!items.length) throw new AppError("订单不存在",404);
   const [detail]=await hydrate(crm,db,items,{customerNames:true});
-  const [cis,pis,linked]=await Promise.all([
-    includeInvoices?crm.related("commercial_invoice","order",[id]):[],
-    includeInvoices?crm.query("payment_invoice",{conditions:[condition("payment_invoice","order",{_id:id},"contains")]}).then(x=>x.items)
-      .catch(error=>{ if (!error.message?.includes("k_ec_000015")) throw error; return []; }):[],
+  const commissions=detail.commissions.filter(c=>c.rule_id);
+  if (!commissions.length) throw new AppError("订单不存在",404);
+  const visible=new Set(commissions.map(c=>c.staff_id));
+  const lines=detail.lines.filter(l=>visible.has(l.consultant_id));
+  const mixed=lines.length!==detail.lines.length;
+  const hiddenSkus=new Set(detail.lines.filter(l=>!visible.has(l.consultant_id)).map(l=>l.sku));
+  const [invoices,linked]=await Promise.all([
+    includeInvoices?orderInvoices(crm,id):{payment_invoices:[],commercial_invoices:[]},
     all(db,`SELECT b.*, j.data AS item FROM batch b JOIN job_item j ON j.job_id=b.job_id AND j.staff_id=b.staff_id
-      WHERE j.order_id=? AND j.eligible=1 ORDER BY b.period DESC`,id),
+      WHERE j.order_id=? AND j.eligible=1 AND ${visibleBatch} ORDER BY b.period DESC`,id),
   ]);
-  return {...detail,payment_invoices:pis.map(r=>paymentItem(r)),commercial_invoices:cis.map(r=>paymentItem(r,true)),
-    batches:linked.map(r=>({...readJson(r.data),batch_id:r.batch_id,period:r.period,status:r.status,currency:r.currency,
+  const order=mixed?{...detail.order,total_fcy:null,total_usd:null,taxes_fcy:null,shipping_fcy:null,discount_fcy:null,discount_usd:null}:detail.order;
+  return {order,lines,commissions,reviews:detail.reviews,refunds:mixed?detail.refunds.filter(x=>x.sku&&!hiddenSkus.has(x.sku)):detail.refunds,
+    after_sales:mixed?[]:detail.after_sales,...invoices,
+    batches:linked.filter(r=>visible.has(r.staff_id)).map(r=>({...readJson(r.data),batch_id:r.batch_id,period:r.period,status:r.status,currency:r.currency,
       amount:readJson(r.item).settlement_amount,line_kind:"original"}))};
 }
 
-export async function receipts(crm,kind,page) {
+async function visibleReceiptOrders(crm,db,ids) {
+  const [headers,lines,versions]=await Promise.all([
+    crm.related("order","_id",ids,{lookup:false,select:["_id","created_time","order_type","financial_status_1","name"]}),
+    crm.related("order_details","order",ids,{select:["_id","order","sales_consultant"]}),
+    rulesData(db,"staff"),
+  ]);
+  const dates=new Map(headers.filter(r=>!isExcluded(r)).map(r=>[reference(r._id),dateMs(r.created_time)]));
+  const saved=versions.map(r=>({...r,configured:!r.staff_id.startsWith("manual:")}));
+  const allowed=new Set(lines.filter(l=>staffRuleAt(saved,reference(l.sales_consultant),dates.get(reference(l.order))))
+    .map(l=>reference(l.order)));
+  return new Map(headers.filter(r=>allowed.has(reference(r._id))).map(r=>[reference(r._id),r.name]));
+}
+
+export async function receipts(crm,db,kind,page) {
   const offset=(page-1)*50, orderBy=[{field:"_createdAt",direction:"desc"}];
   if (kind==="payments") {
-    const {items,total}=await crm.query("payment_invoice",{size:50,offset,count:true,orderBy});
+    const {items}=await crm.query("payment_invoice",{size:50,offset,orderBy});
     const rows=items.map(r=>paymentItem(r));
-    const names=crmBy(await crm.related("order","_id",rows.map(x=>x.order_id),{lookup:false,select:["_id","name"]}));
-    return {items:rows.map(r=>({...r,order_name:names.get(r.order_id)?.name})),status_options:{},total,page,size:50};
+    const names=await visibleReceiptOrders(crm,db,rows.map(x=>x.order_id));
+    const visible=rows.filter(r=>names.has(r.order_id)).map(r=>({...r,order_name:names.get(r.order_id)}));
+    return {items:visible,status_options:{},total:visible.length,page,size:50};
   }
   const [sales,notes]=await Promise.all([crm.query("after_sales_order",{size:50,offset,count:true,orderBy}),
     crm.query("credit_note",{size:50,offset,count:true,orderBy})]);
   const rows=sales.items.map(afterSale);
-  const names=crmBy(await crm.related("order","_id",rows.map(x=>x.order_id),{lookup:false,select:["_id","name"]}));
-  return {items:rows.map(r=>({...r,order_name:names.get(r.order_id)?.name})),credit_notes:notes.items.map(creditNote),
-    total:Math.max(sales.total||0,notes.total||0),page,size:50};
+  const names=await visibleReceiptOrders(crm,db,[...rows.map(x=>x.order_id),...notes.items.flatMap(n=>references(n.order_no))]);
+  const visible=rows.filter(r=>names.has(r.order_id)).map(r=>({...r,order_name:names.get(r.order_id)}));
+  const refunds=notes.items.filter(r=>references(r.order_no).some(id=>names.has(id))).map(creditNote);
+  return {items:visible,credit_notes:refunds,total:Math.max(visible.length,refunds.length),page,size:50};
 }
 
 export async function fxRows(db,period=null) {
@@ -368,15 +507,39 @@ export async function saveRule(db,crm,actor,kind,data) {
   let id, value;
   if (kind==="staff") {
     const {staff_id,staff_name,effective_from,effective_to,starter_rate,reorder_rate,signing_fee,
-      signing_fee_currency,settlement_currency,note,original_staff_id}=data;
-    if (!staff_id||!staff_name||!/^\d{4}-\d{2}-\d{2}$/.test(effective_from||"")
-       ||(effective_to&&effective_to<effective_from)||![starter_rate,reorder_rate].every(v=>Number.isFinite(v)&&v>=0&&v<=1)
+      signing_fee_currency,settlement_currency,note}=data;
+    const validDate=value=>/^\d{4}-\d{2}-\d{2}$/.test(value||"")&&new Date(value).toJSON()?.slice(0,10)===value;
+    if (!staff_id||String(staff_id).startsWith("manual:")||!validDate(effective_from)
+       ||(effective_to&&(!validDate(effective_to)||effective_to<effective_from))) throw new AppError("请核对销售和费率生效日期");
+    id=staff_id+":"+effective_from;
+    if (data.end_version) {
+      if (!effective_to) throw new AppError("请选择失效日期");
+      const existing=await one(db,"SELECT data FROM rule WHERE kind='staff' AND id=?",id);
+      if (!existing) throw new AppError("已保存的费率版本不存在",404);
+      value={...readJson(existing.data),effective_to};
+      const result=await db.batch([
+        statement(db,"UPDATE rule SET data=? WHERE kind='staff' AND id=? AND data=?",JSON.stringify(value),id,existing.data),
+        statement(db,`INSERT INTO audit(entity_type,entity_id,action,actor,detail,created_at)
+          SELECT 'staff',?,'save',?,?,? WHERE changes()>0`,id,actor,JSON.stringify(value),Date.now()),
+      ]);
+      if (!result[0].meta.changes) throw new AppError("费率版本已更新，请重新打开",409);
+      return {ok:true,revision:await staffRevision(db)};
+    }
+    if (![starter_rate,reorder_rate].every(v=>Number.isFinite(v)&&v>=0&&v<=1)
        ||!Number.isFinite(signing_fee)||signing_fee<0||![signing_fee_currency,settlement_currency].every(v=>/^[A-Z]{3}$/.test(v||""))) {
       throw new AppError("请核对人员规则、日期、费率和币种");
     }
-    if (original_staff_id&&original_staff_id!==staff_id&&!original_staff_id.startsWith("manual:")) throw new AppError("已绑定人员请新增规则");
-    id=staff_id+":"+effective_from;
-    value={staff_id,staff_name,effective_from,effective_to,starter_rate,reorder_rate,signing_fee,signing_fee_currency,settlement_currency,note};
+    const staff=(await directory(crm)).staff.find(r=>r.staff_id===staff_id);
+    if (!staff) throw new AppError("请从 CRM 名单选择销售");
+    value={staff_id,staff_name:staff.name||staff_name,effective_from,effective_to:effective_to||"",starter_rate,reorder_rate,
+      signing_fee,signing_fee_currency,settlement_currency,note};
+    const result=await db.batch([
+      statement(db,"INSERT OR IGNORE INTO rule(kind,id,data) VALUES('staff',?,?)",id,JSON.stringify(value)),
+      statement(db,`INSERT INTO audit(entity_type,entity_id,action,actor,detail,created_at)
+        SELECT 'staff',?,'save',?,?,? WHERE changes()>0`,id,actor,JSON.stringify(value),Date.now()),
+    ]);
+    if (!result[0].meta.changes) throw new AppError("该销售已有相同生效日期的规则，请新增其他生效日期",409);
+    return {ok:true,revision:await staffRevision(db)};
   } else if (kind==="fx") {
     const period=monthCheck(data.period);
     const currency=String(data.currency||"").trim().toUpperCase();

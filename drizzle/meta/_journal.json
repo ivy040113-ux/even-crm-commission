@@ -15,6 +15,13 @@
       "when": 1795737600001,
       "tag": "0001_live_previews",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1795737600002,
+      "tag": "0002_staff_visibility",
+      "breakpoints": true
     }
   ]
 }

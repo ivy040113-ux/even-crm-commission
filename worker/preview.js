@@ -1,7 +1,8 @@
 import { AppError, dateMs, monthCheck } from "./crm.js";
-import { all, audit, one, readJson, round, run, statement } from "./finance.js";
+import { all, applicableStaff, configuredPeople, one, readJson, round, run, staffRevision, staffRevisionSQL, statement, visibleAdjustment, visibleBatch } from "./finance.js";
+import { orderScope } from "./order-scope.js";
 import { batchList, collectCarryRefunds } from "./settlements.js";
-import { UNASSIGNED, checkRules, checkSources, ensureMonths, exceptionGroups, lease, monthWindow, processMonth, queueOrders, scanMonth } from "./preview-store.js";
+import { UNASSIGNED, categories, checkRules, checkSources, ensureMonths, exceptionGroups, lease, monthWindow, processMonth, queueOrders, scanMonth } from "./preview-store.js";
 
 const previewRow=(db,period)=>one(db,`SELECT m.*,(SELECT count(*) FROM preview_queue q WHERE q.period=m.period) AS remaining
   FROM preview_month m WHERE m.period=?`,period);
@@ -11,14 +12,34 @@ const info = row=>({
   expected:row?.expected??null,remaining:row?.remaining??null,
 });
 const getSummary = row=>row?.summary?readJson(row.summary):null;
+const currentSummary = (row,rev)=>row?.staff_rev===rev ? getSummary(row) : null;
+const refreshInfo = (row,rev)=>row&&row.staff_rev!==rev&&row.phase==="ready" ? {...info(row),phase:"work",stale:true} : info(row);
+const staffedItem = applicableStaff("i.staff_id","p.order_date");
+const itemSource = `FROM preview_item i JOIN preview_order p ON p.period=i.period AND p.order_id=i.order_id
+  WHERE i.period=? AND ${staffedItem}`;
+const issueRows=`WITH issue_items AS (
+  SELECT p.order_id,p.period,json_extract(e.value,'$.code') AS code,json_extract(e.value,'$.message') AS message,
+    json_extract(?, '$.'||json_extract(e.value,'$.code')) AS category
+  FROM preview_order p JOIN preview_item i ON i.period=p.period AND i.order_id=p.order_id
+  JOIN json_each(i.data,'$.exceptions') e
+  WHERE p.period IN (?,?) AND ${staffedItem}
+    AND (p.period!='unassigned' OR json_extract(e.value,'$.code')='missing_paid_at')
+    AND json_extract(e.value,'$.code') NOT IN ('missing_staff','missing_rate')
+  UNION ALL
+  SELECT p.order_id,p.period,'missing_fx','缺少月度汇率：'||(SELECT group_concat(value,'、') FROM json_each(i.data,'$.missing_fx')),'rules'
+  FROM preview_order p JOIN preview_item i ON i.period=p.period AND i.order_id=p.order_id
+  WHERE p.period=? AND p.period!='unassigned' AND ${staffedItem} AND json_array_length(i.data,'$.missing_fx')>0
+) `;
+const issueArgs = period=>[JSON.stringify(categories),period,UNASSIGNED,period];
 
 async function adjustments(db,period,sid,currency,projected=[]) {
-  const rows=await all(db,`SELECT * FROM adjustment WHERE staff_id=? AND currency=? AND event_month<=?
-    AND remaining_amount>0 ORDER BY event_month,adjustment_id`,sid,currency,period);
+  const rows=await all(db,`SELECT a.* FROM adjustment a WHERE staff_id=? AND currency=? AND event_month<=?
+    AND remaining_amount>0 AND ${visibleAdjustment} ORDER BY event_month,adjustment_id`,sid,currency,period);
   const known=new Set((await all(db,`SELECT refund_key FROM adjustment WHERE staff_id=? AND currency=? AND event_month<=?
     AND refund_key IS NOT NULL`,sid,currency,period)).map(r=>r.refund_key));
   const previous=await all(db,`SELECT j.value AS item FROM preview_month p,json_each(p.summary,'$.projected') j
-    WHERE p.period<? AND json_extract(j.value,'$.staff_id')=? AND json_extract(j.value,'$.currency')=?`,period,sid,currency);
+    WHERE p.period<? AND json_extract(j.value,'$.staff_id')=? AND json_extract(j.value,'$.currency')=?
+      AND EXISTS(SELECT 1 FROM batch b WHERE b.batch_id=json_extract(j.value,'$.source_batch_id') AND ${visibleBatch})`,period,sid,currency);
   const open=new Map([...previous.map(r=>readJson(r.item)),...projected
     .filter(r=>r.staff_id===sid&&r.currency===currency&&r.event_month<=period)]
     .filter(r=>!known.has(r.refund_key)).map(r=>[r.refund_key,r]));
@@ -44,21 +65,23 @@ function sameOffsets(a,b) {
     &&JSON.stringify(keyed(a.adjustments||[]))===JSON.stringify(keyed(b.adjustments||[]));
 }
 
-async function summarize(crm,db,period) {
+async function summarize(crm,db,period,rev) {
   const [stats,originals,byStaff,issueCount]=await Promise.all([
-    one(db,`SELECT (SELECT count(*) FROM preview_order WHERE period=?) AS source,
-      (SELECT count(DISTINCT order_id) FROM preview_item WHERE eligible=1 AND period=?) AS eligible`,period,period),
-    all(db,`SELECT currency,round(sum(json_extract(data,'$.commission_usd')),2) AS amount,count(*) AS orders
-      FROM preview_item WHERE period=? AND eligible=1 AND currency IS NOT NULL GROUP BY currency ORDER BY currency`,period),
-    all(db,`SELECT staff_id,max(json_extract(data,'$.staff_name')) AS staff_name,
-      json_extract(data,'$.settlement_currency') AS currency, count(*) AS order_count,
-      sum(CASE WHEN json_type(data,'$.settlement_amount') IS NULL THEN 1 ELSE 0 END) AS unconverted,
-      round(sum(json_extract(data,'$.settlement_amount')),2) AS amount
-      FROM preview_item WHERE period=? AND eligible=1 GROUP BY staff_id,currency ORDER BY staff_name,currency`,period),
-    one(db,"SELECT count(*) AS count FROM preview_order WHERE period=? AND json_array_length(issues)>0",period),
+    one(db,`SELECT count(DISTINCT i.order_id) AS source,count(DISTINCT CASE WHEN i.eligible=1 THEN i.order_id END) AS eligible
+      ${itemSource}`,period),
+    all(db,`SELECT i.currency,round(sum(json_extract(i.data,'$.commission_usd')),2) AS amount,count(*) AS orders
+      ${itemSource} AND i.eligible=1 AND i.currency IS NOT NULL GROUP BY i.currency ORDER BY i.currency`,period),
+    all(db,`SELECT i.staff_id,max(json_extract(i.data,'$.staff_name')) AS staff_name,
+      json_extract(i.data,'$.settlement_currency') AS currency, count(*) AS order_count,
+      sum(CASE WHEN json_type(i.data,'$.settlement_amount') IS NULL THEN 1 ELSE 0 END) AS unconverted,
+      round(sum(json_extract(i.data,'$.settlement_product')),2) AS product,
+      round(sum(json_extract(i.data,'$.settlement_amount')),2) AS amount
+      ${itemSource} AND i.eligible=1 GROUP BY i.staff_id,currency ORDER BY staff_name,currency`,period),
+    one(db,issueRows+"SELECT count(DISTINCT order_id) AS count FROM issue_items WHERE period=? AND category IS NOT NULL",...issueArgs(period),period),
   ]);
-  const fx=await all(db,`SELECT DISTINCT staff_id,f.value AS currency FROM preview_item i,json_each(i.data,'$.missing_fx') f
-    WHERE i.period=? AND eligible=1 ORDER BY staff_id,currency`,period);
+  const fx=await all(db,`SELECT DISTINCT i.staff_id,f.value AS currency FROM preview_item i
+    JOIN preview_order p ON p.period=i.period AND p.order_id=i.order_id JOIN json_each(i.data,'$.missing_fx') f
+    WHERE i.period=? AND i.eligible=1 AND ${staffedItem} ORDER BY i.staff_id,currency`,period);
   const currenciesPerStaff=new Map();
   for (const row of byStaff) currenciesPerStaff.set(row.staff_id,(currenciesPerStaff.get(row.staff_id)||0)+1);
   const prior=getSummary(await previewRow(db,period))?.projected||[];
@@ -71,32 +94,45 @@ async function summarize(crm,db,period) {
     const ledger=await adjustments(db,period,group.staff_id,group.currency,projected);
     const extra=amount===null?{payable_amount:null,adjustment_amount:null,pending_offset:null,adjustments:[]}:costPlan(amount,ledger);
     rows.push({period,status:"preview",staff_id:group.staff_id,staff_name:group.staff_name,currency:group.currency,
-      order_count:group.order_count,original_amount:amount,missing_fx,mixed,...extra});
+      order_count:group.order_count,original_amount:amount,
+      product_amount:amount===null?null:group.product,signing_amount:amount===null?null:round(amount-(group.product||0)),
+      missing_fx,mixed,...extra});
   }
   const checkedAt=Date.now();
-  await run(db,`UPDATE preview_month SET summary=?,version=version+1,phase='ready',refreshed_at=?,error=NULL,retry_at=0
-    WHERE period=? AND NOT EXISTS(SELECT 1 FROM preview_queue WHERE period=?)`,
+  await run(db,`UPDATE preview_month SET summary=?,version=version+1,phase='ready',refreshed_at=?,error=NULL,retry_at=0,staff_rev=?
+    WHERE period=? AND NOT EXISTS(SELECT 1 FROM preview_queue WHERE period=?) AND (${staffRevisionSQL})=?`,
     JSON.stringify({rows,originals,eligible:stats.eligible,orders:stats.source,exceptions:issueCount.count,projected}),
-    checkedAt,period,period);
+    checkedAt,rev,period,period,rev);
   if (period!==UNASSIGNED&&JSON.stringify(prior)!==JSON.stringify(projected)) {
-    await run(db,"UPDATE preview_month SET phase='work' WHERE phase='ready' AND period>? AND period!='unassigned'",period);
+    await run(db,"UPDATE preview_month SET phase='work' WHERE phase='ready' AND period>? AND period!='unassigned' AND period NOT LIKE 'orders%'",period);
   }
 }
 
-export async function advance(crm,db,period,unassignedFirst=false) {
+export async function advance(crm,db,period,unassignedFirst=false,orderQuery=null) {
   monthCheck(period);
+  const browse=orderQuery&&(await configuredPeople(db)).length?await orderScope(period,orderQuery):null;
   return lease(db,async()=>{
     await ensureMonths(db,period);
+    if (browse) await run(db,"INSERT OR IGNORE INTO preview_month(period) VALUES(?)",browse.id);
+    const rev=await staffRevision(db);
     await checkRules(db);
+    await run(db,"UPDATE preview_month SET phase='work' WHERE phase='ready' AND staff_rev<>? AND period NOT LIKE 'orders%'",rev);
     const live=await checkSources(crm,db);
     const priorities=unassignedFirst?[period,UNASSIGNED,...monthWindow(period).slice(1)]:[...monthWindow(period),UNASSIGNED];
+    if (browse) priorities.unshift(browse.id);
+    const other=await all(db,"SELECT period FROM preview_month WHERE phase!='ready' AND period NOT LIKE 'orders%' ORDER BY period DESC");
+    for (const {period} of other) if (!priorities.includes(period)) priorities.push(period);
     const stages=await all(db,`SELECT m.* FROM json_each(?) p JOIN preview_month m ON m.period=p.value
        WHERE m.phase!='ready' AND retry_at<=? ORDER BY p.key`,JSON.stringify(priorities),Date.now());
     const next=stages[0];
     if (!next) return {again:live.again,checked_at:live.checked_at,source_error:live.error,scope:null};
     try {
-      if (next.phase==="scan") await scanMonth(crm,db,next);
-      else if (!await processMonth(crm,db,next.period)) await summarize(crm,db,next.period);
+      const browsing=next.period===browse?.id?browse:null;
+      if (next.phase==="scan") await scanMonth(crm,db,next,browsing);
+      else if (!await processMonth(crm,db,next.period,browsing)) {
+        if (browsing) await run(db,"UPDATE preview_month SET phase='ready',error=NULL,retry_at=0,refreshed_at=? WHERE period=?",Date.now(),next.period);
+        else await summarize(crm,db,next.period,rev);
+      }
       return {again:true,checked_at:live.checked_at,source_error:live.error,scope:next.period,phase:info(await previewRow(db,next.period))};
     } catch (error) {
       const message=error instanceof AppError?error.message:"读取或计算暂时失败";
@@ -112,46 +148,47 @@ async function lastCheck(db) {
   return {checked_at:row.checked??null,source_error:row.retry>Date.now()?"CRM 检查暂未完成":null};
 }
 
-async function trend(db,period) {
+async function trend(db,period,rev) {
   const months=monthWindow(period);
   const cached=await all(db,`SELECT m.* FROM preview_month m JOIN json_each(?) p ON p.value=m.period`,JSON.stringify(months));
   const byMonth=new Map(cached.map(r=>[r.period,r]));
-  const missing=months.filter(p=>!byMonth.get(p)?.summary);
+  const missing=months.filter(p=>!currentSummary(byMonth.get(p),rev));
   const snapshots=missing.length?await all(db,`SELECT b.period,json_extract(j.data,'$.currency') AS currency,
     round(sum(json_extract(j.data,'$.commission_usd')),2) AS amount
     FROM batch b JOIN json_each(?) p ON p.value=b.period
     JOIN job_item j ON j.job_id=b.job_id AND j.staff_id=b.staff_id AND j.eligible=1
-    WHERE json_extract(j.data,'$.currency') IS NOT NULL GROUP BY b.period,currency`,JSON.stringify(missing)):[];
+    WHERE json_extract(j.data,'$.currency') IS NOT NULL AND ${visibleBatch} GROUP BY b.period,currency`,JSON.stringify(missing)):[];
   return months.reverse().map(month=>{
-    const snapshot=byMonth.get(month), summary=getSummary(snapshot);
+    const snapshot=byMonth.get(month), summary=currentSummary(snapshot,rev);
     const prior=snapshots.filter(r=>r.period===month);
-    return {period:month,...info(snapshot),known:!!summary||prior.length>0,source:summary?"crm":prior.length?"batch":null,
+    return {period:month,...refreshInfo(snapshot,rev),known:!!summary||prior.length>0,source:summary?"crm":prior.length?"batch":null,
       amounts:Object.fromEntries((summary?.originals||prior).map(r=>[r.currency,r.amount]))};
   });
 }
 
 export async function overviewPreview(db,period) {
   monthCheck(period);
-  const [row,batches,months,recents,offsets,update]=await Promise.all([
-    previewRow(db,period),batchList(db,new URLSearchParams({period})),trend(db,period),
-    listExceptions(db,new URLSearchParams({period,size:"8"})),
-    all(db,"SELECT currency,round(sum(remaining_amount),2) AS amount,count(*) AS count FROM adjustment WHERE remaining_amount>0 GROUP BY currency"),
-    lastCheck(db),
+  const rev=await staffRevision(db);
+  const [row,settlement,months,offsets]=await Promise.all([
+    previewRow(db,period),settlementPreview(db,new URLSearchParams({period}),rev),trend(db,period,rev),
+    all(db,`SELECT currency,round(sum(remaining_amount),2) AS amount,count(*) AS count FROM adjustment a
+      WHERE remaining_amount>0 AND ${visibleAdjustment} GROUP BY currency`),
   ]);
-  const summary=getSummary(row);
-  return {period,preview:info(row),checked_at:update.checked_at,source_error:update.source_error,
+  const summary=currentSummary(row,rev);
+  return {period,preview:refreshInfo(row,rev),checked_at:settlement.checked_at,source_error:settlement.source_error,
     accrued:{orders:summary?.orders??null,items:summary?.originals||[]},
     paid_orders:summary?.orders??null,
     eligible:{orders:summary?.eligible??null,items:summary?.originals||[]},
-    open_exceptions:summary?.exceptions??null,batches:batches.items,trend:months,
-    pending_refund:{items:offsets,count:offsets.reduce((n,x)=>n+x.count,0)},exceptions:recents.items};
+    open_exceptions:summary?.exceptions??null,batches:settlement.items,trend:months,
+    pending_refund:{items:offsets,count:offsets.reduce((n,x)=>n+x.count,0)}};
 }
 
-export async function settlementPreview(db,q) {
+export async function settlementPreview(db,q,revision) {
   const period=monthCheck(q.get("period"));
-  const [month,formal,update]=await Promise.all([previewRow(db,period),batchList(db,new URLSearchParams({period})),lastCheck(db)]);
-  const ready=info(month);
-  const rows=getSummary(month)?.rows||[];
+  const [month,formal,update,rev]=await Promise.all([
+    previewRow(db,period),batchList(db,new URLSearchParams({period})),lastCheck(db),revision??staffRevision(db)]);
+  const ready=refreshInfo(month,rev);
+  const rows=currentSummary(month,rev)?.rows||[];
   const staffWithPreview=new Set(rows.map(r=>r.staff_id));
   const batches=new Map(formal.items.map(r=>[r.staff_id,r]));
   const display=formal.items.filter(b=>b.status!=="draft"||!staffWithPreview.has(b.staff_id)).map(b=>{
@@ -175,16 +212,16 @@ export async function previewDetails(db,q) {
   const period=monthCheck(q.get("period"));
   const staff=q.get("staff_id");
   if (!staff) throw new AppError("请选择销售");
-  const month=await previewRow(db,period);
-  const details=(getSummary(month)?.rows||[]).find(r=>r.staff_id===staff&&(!q.get("currency")||r.currency===q.get("currency")));
+  const [month,rev]=await Promise.all([previewRow(db,period),staffRevision(db)]);
+  const details=(currentSummary(month,rev)?.rows||[]).find(r=>r.staff_id===staff&&(!q.get("currency")||r.currency===q.get("currency")));
   if (!details) throw new AppError("没有可查看的预览",404);
   const page=Math.max(1,Math.min(10000,Number.parseInt(q.get("page"),10)||1));
   const size=40;
-  const where="period=? AND staff_id=? AND eligible=1 AND json_extract(data,'$.settlement_currency')=?";
+  const where=`${itemSource} AND i.staff_id=? AND i.eligible=1 AND json_extract(i.data,'$.settlement_currency')=?`;
   const params=[period,staff,details.currency];
-  const [records,count]=await Promise.all([all(db,`SELECT data FROM preview_item WHERE ${where}
-    ORDER BY json_extract(data,'$.paid_at'),order_id LIMIT ? OFFSET ?`,...params,size,(page-1)*size),
-    one(db,`SELECT count(*) AS count FROM preview_item WHERE ${where}`,...params)]);
+  const [records,count]=await Promise.all([all(db,`SELECT i.data ${where}
+    ORDER BY p.paid_at,i.order_id LIMIT ? OFFSET ?`,...params,size,(page-1)*size),
+    one(db,`SELECT count(*) AS count ${where}`,...params)]);
   return {summary:details,preview:info(month),page,size,total:count.count,
     items:records.map(row=>{
       const data=readJson(row.data);
@@ -200,15 +237,20 @@ export async function listExceptions(db,q) {
   const search=(q.get("q")||"").trim().toLowerCase().slice(0,150);
   const page=Math.max(1,Math.min(10000,Number.parseInt(q.get("page"),10)||1));
   const size=Math.min(60,Math.max(8,Number.parseInt(q.get("size"),10)||30));
-  const where=["p.period IN(?, 'unassigned')","json_array_length(p.issues)>0"];
-  const args=[period];
-  if (group) {where.push("EXISTS(SELECT 1 FROM json_each(p.issues) e WHERE json_extract(e.value,'$.group')=?)");args.push(group);}
+  const category=group?" AND i.category=?":"";
+  const where=["p.period IN(?, 'unassigned')",`EXISTS(SELECT 1 FROM issue_items i WHERE i.order_id=p.order_id
+    AND i.period=p.period AND i.category IS NOT NULL${category})`];
+  const args=[...issueArgs(period),period,...(group?[group]:[])];
   if (search) {where.push("(instr(lower(p.order_id),?)>0 OR instr(lower(coalesce(p.order_name,'')),?)>0)");args.push(search,search);}
   const scope=where.join(" AND ");
   const [count,rows,month,unassigned]=await Promise.all([
-    one(db,`SELECT count(DISTINCT p.order_id) AS count FROM preview_order p WHERE ${scope}`,...args),
-    all(db,`SELECT p.* FROM preview_order p WHERE ${scope}
-        GROUP BY p.order_id ORDER BY p.paid_at IS NULL DESC,p.paid_at DESC,p.order_id DESC LIMIT ? OFFSET ?`,...args,size,(page-1)*size),
+    one(db,issueRows+`SELECT count(DISTINCT p.order_id) AS count FROM preview_order p WHERE ${scope}`,...args),
+    all(db,issueRows+`SELECT p.order_id,p.order_name,p.kind,p.period,p.paid_at,
+      (SELECT json_group_array(json_object('code',code,'message',message,'group',category,'blocking',json('true'))) FROM (
+        SELECT DISTINCT code,message,category FROM issue_items WHERE order_id=p.order_id AND period=p.period AND category IS NOT NULL
+      )) AS issues
+      FROM preview_order p WHERE ${scope}
+      GROUP BY p.order_id ORDER BY p.paid_at IS NULL DESC,p.paid_at DESC,p.order_id DESC LIMIT ? OFFSET ?`,...args,size,(page-1)*size),
     previewRow(db,period),previewRow(db,UNASSIGNED),
   ]);
   return {items:rows.map(r=>{
@@ -218,8 +260,8 @@ export async function listExceptions(db,q) {
 }
 
 async function verifyHeads(crm,db,period,staff,currency) {
-  const records=await all(db,`SELECT order_id,json_extract(data,'$.source_updated_at') AS changed_at
-    FROM preview_item WHERE period=? AND staff_id=? AND eligible=1 AND json_extract(data,'$.settlement_currency')=?`,
+  const records=await all(db,`SELECT i.order_id,json_extract(i.data,'$.source_updated_at') AS changed_at
+    ${itemSource} AND i.staff_id=? AND i.eligible=1 AND json_extract(i.data,'$.settlement_currency')=?`,
     period,staff,currency);
   const ids=records.map(x=>x.order_id);
   if (!ids.length) throw new AppError("没有可确认的订单");
@@ -246,7 +288,9 @@ export async function confirmPreview(crm,db,actor,body) {
       throw new AppError("CRM 变更检查尚未完成，请核对更新后的预览",409);
     }
     const month=await previewRow(db,period);
-    if (!month||month.phase!=="ready"||month.version!==body.version) throw new AppError("月结预览已变化，请核对最新金额",409);
+    if (!month||month.staff_rev!==await staffRevision(db)||month.phase!=="ready"||month.version!==body.version) {
+      throw new AppError("月结预览已变化，请核对最新金额",409);
+    }
     const snapshot=getSummary(month);
     const selected=snapshot.rows.find(r=>r.staff_id===staff);
     if (!selected||selected.payable_amount===null) throw new AppError("请先补齐这位销售的汇率或结算规则");
@@ -283,7 +327,7 @@ export async function confirmPreview(crm,db,actor,body) {
         id,period,actor,now,JSON.stringify({rev,preview:body.version}),period,body.version,rev,period,staff),
       ...projectActions,
       statement(db,`INSERT INTO job_item(job_id,order_id,staff_id,eligible,data)
-         SELECT ?,order_id,staff_id,1,data FROM preview_item WHERE period=? AND staff_id=? AND eligible=1
+         SELECT ?,i.order_id,i.staff_id,1,i.data ${itemSource} AND i.staff_id=? AND i.eligible=1
           AND EXISTS(SELECT 1 FROM job WHERE id=?)`,id,period,staff,id),
       statement(db,`INSERT INTO batch(period,staff_id,status,job_id,currency,data)
          SELECT ?,?,'confirmed',?,?,json_set(?,'$.adjustments',json((${statementPlan}))) WHERE EXISTS(SELECT 1 FROM job WHERE id=?)

@@ -1,5 +1,6 @@
 import { AppError, chinaDate, condition, dateMs, monthFilter, reference, references, relativeMonth } from "./crm.js";
-import { all, exchange, fxRows, hydrate, one, readJson, run, statement } from "./finance.js";
+import { all, exchange, fxRows, hydrate, one, orderIndex, readJson, run, statement } from "./finance.js";
+import { orderScopeFilters } from "./order-scope.js";
 
 export const UNASSIGNED = "unassigned";
 const pageSize = 100;
@@ -22,7 +23,7 @@ export const exceptionGroups = [
   {id:"refunds",label:"退款与调整"},
 ];
 
-const categories = {
+export const categories = {
   kit_review:"order",unknown_sku:"order",missing_customer:"order",missing_line_amount:"order",discount_missing:"order",
   missing_currency:"rules",missing_staff:"rules",missing_rate:"rules",missing_fx:"rules",mixed_settlement_currency:"rules",
   missing_paid_at:"payments",refund_unallocated:"refunds",
@@ -92,7 +93,7 @@ export async function checkRules(db) {
     const data=readJson(row.detail)||{};
     if (row.entity_type==="adjustment"||row.action==="lock") {
       const batch=row.action==="lock"?await one(db,"SELECT period FROM batch WHERE batch_id=?",row.entity_id):null;
-      await run(db,"UPDATE preview_month SET phase='work' WHERE phase='ready' AND period>=? AND period!='unassigned'",
+      await run(db,"UPDATE preview_month SET phase='work' WHERE phase='ready' AND period>=? AND period!='unassigned' AND period NOT LIKE 'orders%'",
         data.event_month||batch?.period||"0000-01");
     } else if (row.entity_type==="fx") {
       await queuePredicate(db,"WHERE p.period=?",[data.period||row.entity_id.slice(0,7)]);
@@ -102,8 +103,9 @@ export async function checkRules(db) {
         rerun.push({period:UNASSIGNED,id:data.order_id},{period:data.resolution.slice(0,7),id:data.order_id});
       }
     } else if (row.entity_type==="staff" && data.staff_id && !data.staff_id.startsWith("manual:")) {
-      await queuePredicate(db,`WHERE EXISTS(SELECT 1 FROM preview_item x
-        WHERE x.period=p.period AND x.order_id=p.order_id AND x.staff_id=?)`,[data.staff_id]);
+      await queuePredicate(db,`WHERE p.period NOT LIKE 'orders%' AND p.order_date>=? AND EXISTS(SELECT 1 FROM preview_item x
+        WHERE x.period=p.period AND x.order_id=p.order_id AND x.staff_id IN (?,'') )`,
+        [Date.parse(data.effective_from+"T00:00:00+08:00"),data.staff_id]);
     } else if (["staff","sku"].includes(row.entity_type)) await queuePredicate(db);
   }
   await queue(db,rerun);
@@ -137,6 +139,14 @@ async function queueOrderChanges(db,changed) {
   }
   const queued=[];
   for (const r of changed) {
+    const id=reference(r._id);
+    if (r.created_time&&scopes.has("orders:"+chinaDate(dateMs(r.created_time)).slice(0,7))) {
+      queued.push({period:"orders:"+chinaDate(dateMs(r.created_time)).slice(0,7),id});
+    }
+    if (r.paid_at&&scopes.has("orders-paid:"+chinaDate(dateMs(r.paid_at)).slice(0,7))) {
+      queued.push({period:"orders-paid:"+chinaDate(dateMs(r.paid_at)).slice(0,7),id});
+    }
+    for (const period of scopes) if (period.startsWith("orders-search:")) queued.push({period,id});
     if (!paid(r.financial_status_1)||excluded(r.order_type)) continue;
     const scope=hasDate(r.paid_at)?chinaDate(dateMs(r.paid_at)).slice(0,7):UNASSIGNED;
     if (scopes.has(scope)) queued.push({period:scope,id:reference(r._id)});
@@ -157,7 +167,7 @@ async function sourceChanges(db,kind,rows) {
   await queueOrders(db,changedOrderIds);
   if (kind==="credit_note"||kind==="refund_details") {
     const months=rows.map(r=>dateMs(r._createdAt)).filter(Boolean).map(t=>chinaDate(t).slice(0,7)).sort();
-    if (months.length) await run(db,"UPDATE preview_month SET phase='work' WHERE phase='ready' AND period>=? AND period!='unassigned'",months[0]);
+    if (months.length) await run(db,"UPDATE preview_month SET phase='work' WHERE phase='ready' AND period>=? AND period!='unassigned' AND period NOT LIKE 'orders%'",months[0]);
   }
 }
 
@@ -199,14 +209,16 @@ export async function checkSources(crm,db,{force=false}={}) {
   return {again,error,checked_at:checked};
 }
 
-export async function scanMonth(crm,db,initial) {
+export async function scanMonth(crm,db,initial,browse) {
   const period=initial.period;
   let state=initial;
   for (let page=0;page<3;page++) {
     // CRM cannot filter missing paid_at or this payment status field. During
     // initialization only, scan the minimal headers and keep the missing dates.
-    const filters=period===UNASSIGNED?[]:monthFilter("paid_at",period);
-    let expression=period===UNASSIGNED?"":"(1 AND 2)";
+    const filter=browse?orderScopeFilters(browse):period===UNASSIGNED?{conditions:[],expression:""}:
+      {conditions:monthFilter("paid_at",period),expression:"(1 AND 2)"};
+    const filters=filter.conditions;
+    let expression=filter.expression;
     if (state.scan_key) {
       filters.push(condition("order","_id",state.scan_key,"greaterThan"));
       expression=expression?`${expression} AND ${filters.length}`:"1";
@@ -223,7 +235,7 @@ export async function scanMonth(crm,db,initial) {
       phase="work";
     }
     const added=valid.map(r=>reference(r._id)).filter(Boolean);
-    if (phase==="work"&&period!==UNASSIGNED) {
+    if (phase==="work"&&period!==UNASSIGNED&&!browse) {
       const reviews=await all(db,`SELECT json_extract(data,'$.order_id') AS id FROM rule
        WHERE kind='review' AND json_extract(data,'$.review_type')='missing_paid_at'
        AND json_extract(data,'$.decision')='approved' AND substr(json_extract(data,'$.resolution'),1,7)=?`,period);
@@ -285,11 +297,11 @@ function derive(period,result,quotes) {
   };
 }
 
-export async function processMonth(crm,db,period) {
+export async function processMonth(crm,db,period,browse) {
   const pending=await all(db,"SELECT order_id FROM preview_queue WHERE period=? ORDER BY order_id LIMIT 60",period);
   const planned=pending.map(r=>r.order_id);
   if (!planned.length) return false;
-  const [raw,quotes]=await Promise.all([crm.related("order","_id",planned,{lookup:false}),fxRows(db,period)]);
+  const [raw,quotes]=await Promise.all([crm.related("order","_id",planned,{lookup:false}),browse?[]:fxRows(db,period)]);
   const byId=new Map(raw.map(r=>[reference(r._id),r]));
   const customerIds=[...new Set(raw.map(r=>reference(r.customer)).filter(Boolean))];
   const cached=new Set((await all(db,`SELECT id FROM preview_customer WHERE checked_at>=?
@@ -306,7 +318,14 @@ export async function processMonth(crm,db,period) {
     if (header) headers.push(header);
   }
   const rate=new Map(quotes.map(q=>[q.currency,q]));
-  const results=(await hydrate(crm,db,headers,{preview:true})).map(r=>derive(period,r,rate)).filter(Boolean);
+  const results=browse?await orderIndex(crm,db,headers.filter(r=>{
+    if (browse.search) {
+      const term=browse.search.toLowerCase();
+      return r._id===browse.search||[r.name,r.email].some(x=>String(x||"").toLowerCase().includes(term));
+    }
+    const date=dateMs(browse.paid?r.paid_at:r.created_time);
+    return date&&chinaDate(date).slice(0,7)===browse.month;
+  })):(await hydrate(crm,db,headers,{preview:true})).map(r=>derive(period,r,rate)).filter(Boolean);
   const values=placeholdersFor(ids);
   const commands=[
     ...["preview_link","preview_item","preview_order"].map(table=>statement(db,`DELETE FROM ${table} WHERE period=? AND order_id IN (SELECT value FROM json_each(?))`,period,values)),

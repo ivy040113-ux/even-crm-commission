@@ -1,5 +1,5 @@
 import { AppError, condition, dateMs, monthCheck, monthFilter, reference, chunks, chinaDate } from "./crm.js";
-import { all, audit, exchange, fxRows, hydrate, one, readJson, round, run, statement } from "./finance.js";
+import { all, audit, exchange, fxRows, hydrate, one, readJson, round, run, statement, visibleAdjustment, visibleBatch } from "./finance.js";
 
 const pickBatch = row=>({...readJson(row.data),batch_id:row.batch_id,period:row.period,staff_id:row.staff_id,
   currency:row.currency,status:row.status,job_id:row.job_id});
@@ -10,14 +10,14 @@ function publicJob(row) {
 }
 
 export async function batchList(db,q) {
-  const where=[], args=[];
-  for (const key of ["period","status","staff_id"]) if (q.get(key)) {where.push(key+"=?");args.push(q.get(key));}
-  const rows=await all(db,"SELECT * FROM batch"+(where.length?" WHERE "+where.join(" AND "):"")+" ORDER BY period DESC, staff_id",...args);
+  const where=[visibleBatch], args=[];
+  for (const key of ["period","status","staff_id"]) if (q.get(key)) {where.push("b."+key+"=?");args.push(q.get(key));}
+  const rows=await all(db,"SELECT b.* FROM batch b WHERE "+where.join(" AND ")+" ORDER BY b.period DESC, b.staff_id",...args);
   return {items:rows.map(pickBatch),total:rows.length};
 }
 
 export async function batchDetail(db,id) {
-  const row=await one(db,"SELECT * FROM batch WHERE batch_id=?",id);
+  const row=await one(db,`SELECT b.* FROM batch b WHERE b.batch_id=? AND ${visibleBatch}`,id);
   if (!row) throw new AppError("结算批次不存在",404);
   const batch=pickBatch(row);
   const [items,logs,allocations]=await Promise.all([
@@ -68,8 +68,8 @@ function convertEntry(entry,target,quotes) {
 }
 
 async function activeRefunds(db,period,sid,currency) {
-  return (await all(db,`SELECT * FROM adjustment WHERE event_month<=? AND staff_id=? AND remaining_amount>0
-    AND currency=? ORDER BY event_month,adjustment_id`,period,sid,currency)).map(r=>({...r,...readJson(r.data)}));
+  return (await all(db,`SELECT a.* FROM adjustment a WHERE event_month<=? AND staff_id=? AND remaining_amount>0
+    AND currency=? AND ${visibleAdjustment} ORDER BY event_month,adjustment_id`,period,sid,currency)).map(r=>({...r,...readJson(r.data)}));
 }
 
 export async function collectCarryRefunds(crm,db,period) {
@@ -82,7 +82,7 @@ export async function collectCarryRefunds(crm,db,period) {
   for (const group of chunks(orders,40)) {
     const originals=await all(db,`SELECT b.batch_id,b.currency,b.data AS batch,j.data AS record,j.staff_id,j.order_id FROM batch b
       JOIN job_item j ON j.job_id=b.job_id AND j.staff_id=b.staff_id WHERE b.status IN ('confirmed','locked','paid')
-      AND j.eligible=1 AND j.order_id IN (${group.map(()=>"?").join(",")})`,...group);
+      AND j.eligible=1 AND j.order_id IN (${group.map(()=>"?").join(",")}) AND ${visibleBatch}`,...group);
     const sums=new Map();
     for (const refund of monthRows.filter(r=>group.includes(reference(r.order_no)))) {
       const order_id=reference(refund.order_no);
@@ -111,7 +111,7 @@ export async function collectCarryRefunds(crm,db,period) {
     for (const [key,r] of sums) {
       const amount=round(r.original.settlement_amount*Math.min(1,r.refundValue/r.original.commission_usd));
       if (!(amount>0)) continue;
-      const detail={staff_name:r.staff_name,source_batch_id:r.source_batch_id,adjustment_type:"refund",
+      const detail={staff_name:r.staff_name,source_batch_id:r.source_batch_id,adjustment_type:"refund",order_date:r.original.order_date,
         reason:"按原批次的结算金额及退款比例冲减",refund_key:key};
       projected.push({order_id:r.order_id,staff_id:r.staff_id,event_month:r.event_month,currency:r.currency,
         amount,remaining_amount:amount,data:detail,...detail});
@@ -213,7 +213,7 @@ export async function batchAction(crm,db,actor,id,body) {
   const [expected,target,dateKey]=transition;
   const paymentRef=typeof body.payment_ref==="string"?body.payment_ref.trim().slice(0,200):"";
   if (target==="paid"&&!paymentRef) throw new AppError("必须填写支付编号");
-  const row=await one(db,"SELECT * FROM batch WHERE batch_id=?",id);
+  const row=await one(db,`SELECT b.* FROM batch b WHERE b.batch_id=? AND ${visibleBatch}`,id);
   if (!row) throw new AppError("结算批次不存在",404);
   if (row.status!==expected) throw new AppError("当前状态不能执行此操作",409);
   const data=readJson(row.data);
@@ -260,7 +260,7 @@ export async function batchAction(crm,db,actor,id,body) {
 }
 
 export async function listAdjustments(db) {
-  const rows=await all(db,"SELECT * FROM adjustment ORDER BY adjustment_id DESC LIMIT 300");
+  const rows=await all(db,`SELECT a.* FROM adjustment a WHERE ${visibleAdjustment} ORDER BY adjustment_id DESC LIMIT 300`);
   return {items:rows.map(r=>{const detail=readJson(r.data);return {...r,...detail,detail,status:r.remaining_amount>0?"open":"closed"};})};
 }
 
@@ -270,12 +270,14 @@ export async function manualAdjustment(crm,db,actor,body) {
   if (!(amount>0)||!Number.isFinite(amount)||!body.reason?.trim()) throw new AppError("请填写正数冲减金额及原因");
   const {items}=await crm.query("order",{conditions:[condition("order","_id",body.order_id)],size:1});
   const [order]=await hydrate(crm,db,items);
-  const source=order?.commissions.find(r=>r.staff_id===body.staff_id)||(order?.commissions.length===1?order.commissions[0]:null);
+  const visible=order?.commissions.filter(r=>r.rule_id)||[];
+  const source=visible.find(r=>r.staff_id===body.staff_id)||(visible.length===1&&!body.staff_id?visible[0]:null);
   if (!source?.staff_id||!source?.settlement_currency) throw new AppError("请选择已配置结算币种的销售");
   const current=await one(db,`SELECT b.batch_id,b.currency FROM batch b JOIN job_item j ON j.job_id=b.job_id AND j.staff_id=b.staff_id
      WHERE b.staff_id=? AND j.order_id=? AND j.eligible=1 AND b.status!='draft' ORDER BY b.period DESC LIMIT 1`,source.staff_id,body.order_id);
   const currency=current?.currency||source.settlement_currency;
   const detail={reason:body.reason.trim().slice(0,500),staff_name:source.staff_name,source_batch_id:current?.batch_id,
+    order_date:source.order_date,
     adjustment_type:"manual"};
   await db.batch([statement(db,`INSERT INTO adjustment(order_id,staff_id,event_month,currency,amount,remaining_amount,data)
     VALUES (?,?,?,?,?,?,?)`,body.order_id,source.staff_id,period,currency,round(amount),round(amount),JSON.stringify(detail)),

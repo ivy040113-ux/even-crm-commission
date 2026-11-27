@@ -17,7 +17,7 @@
       <button class="nav-item" data-tab="settlements">月度结算</button>
       <button class="nav-item" data-tab="orders">订单佣金</button>
       <button class="nav-item" data-tab="exceptions">异常中心</button>
-      <button class="nav-item" data-tab="rules">计佣规则</button>
+      <button class="nav-item" data-tab="rules">人员管理</button>
     </nav>
   </aside>
 
@@ -35,6 +35,10 @@
         <div class="card-head trend-head"><h2>可结算商品佣金趋势</h2><label>订单原币 <select id="trendCurrency" class="input"><option value="USD">USD</option></select></label></div>
         <div id="trendChart" class="chart-box table-wrap"></div>
         <p id="trendStatus" class="card-sub" aria-live="polite" hidden></p>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>销售佣金</h2></div>
+        <div class="table-wrap"><table id="dashboardStaff"></table></div>
       </div>
     </section>
 

@@ -9,6 +9,7 @@ function sqlite() {
   const db=new DatabaseSync(":memory:");
   db.exec(readFileSync("drizzle/0000_commission.sql","utf8"));
   db.exec(readFileSync("drizzle/0001_live_previews.sql","utf8"));
+  db.exec(readFileSync("drizzle/0002_staff_visibility.sql","utf8"));
   return {
     prepare(sql) {
       const query=db.prepare(sql);
@@ -139,7 +140,8 @@ test("private Worker reads CRM directly and persists only settlement records",as
     assert.match(home, /<h1 id="pageTitle">总览<\/h1>/);
     assert.doesNotMatch(home, /应计不等于可支付|支付前须确认|从应计到付款/);
     const staff=await get("/api/finance/meta");
-    assert.ok(staff.staff.some(person=>person.staff_id==="s"));
+    assert.equal(staff.staff.length,0);
+    assert.ok((await get("/api/finance/rules/staff")).directory.some(person=>person.staff_id==="s"));
     await get("/api/finance/rules/staff",{staff_id:"s",staff_name:"测试员工",effective_from:"2020-01-01",
       starter_rate:.10,reorder_rate:.10,signing_fee:0,signing_fee_currency:"EUR",settlement_currency:"EUR"});
     const detail=await get("/api/finance/orders/current");
@@ -152,11 +154,16 @@ test("private Worker reads CRM directly and persists only settlement records",as
     for (const id of ["missing-price","missing-discount"]) {
       assert.equal((await get("/api/finance/orders/"+id)).commissions[0].eligible,0);
     }
-    assert.ok((await get("/api/finance/orders?period=2026-11&paid_month=2026-11")).items.length>0);
+    const orderPath="/api/finance/orders?period=2026-11&paid_month=2026-11";
+    assert.equal((await get(orderPath)).pages,null);
+    for (let step=0;step<8;step++) {
+      await get("/api/finance/preview/advance",{period:"2026-11",orders:{paid_month:"2026-11"}});
+      if ((await get(orderPath)).phase==="ready") break;
+    }
+    assert.ok((await get(orderPath)).items.length>0);
     assert.deepEqual((await get("/api/finance/exceptions?period=2026-10")).items,[]);
     assert.equal((await get("/api/finance/payments")).items.length,1);
     assert.equal((await get("/api/finance/after-sales")).items.length,0);
-    assert.equal((await get("/api/finance/overview?period=2026-11")).paid_orders,null);
     assert.ok((await get("/api/finance/audit")).items.length);
     let job=await get("/api/finance/settlements/generate",{period:"2026-11"});
     while (!job.done) job=await get("/api/finance/settlements/step",{id:job.id});
@@ -299,5 +306,99 @@ test("automatic preview produces independent history, scoped issues, and immutab
     Object.assign(example,baseline);
     Date.now=realNow;
     globalThis.fetch=originalFetch;
+  }
+});
+
+test("saved staff versions govern order pages, invoices, and shared settlement totals",async()=>{
+  const savedFetch=globalThis.fetch, realNow=Date.now, baseline=structuredClone(example);
+  Date.now=()=>ms(11,27);
+  globalThis.fetch=dummyFetch;
+  const env={DB:sqlite(),CRM_CLIENT_ID:"only-test-id",CRM_CLIENT_SECRET:"only-test-secret",CRM_NAMESPACE:"visibility_test"};
+  const req=(path,body)=>worker.fetch(new Request("https://unit.invalid"+path,{method:body?"POST":"GET",body:body?JSON.stringify(body):undefined,
+    headers:{"oai-authenticated-user-id":"owner"}}),env);
+  const call=async(path,body)=>{
+    const response=await req(path,body),data=await response.json();
+    assert.equal(response.status,200,JSON.stringify(data));
+    return data;
+  };
+  const staff=(staff_id,effective_from,reorder_rate=.1,other={})=>({staff_id,effective_from,starter_rate:.08,reorder_rate,signing_fee:150,
+    signing_fee_currency:"EUR",settlement_currency:"EUR",...other});
+  const orders="/api/finance/orders?period=2026-11";
+  const tick=orders=>call("/api/finance/preview/advance",{period:"2026-11",orders});
+  const drive=async orders=>{
+    for (let step=0;step<100;step++) {
+      const result=await tick(orders);
+      assert.equal(result.phase?.error??null,null,JSON.stringify(result));
+      if (!result.again) return;
+    }
+    assert.fail("preview did not finish");
+  };
+  try {
+    example.sales_staff.push({_id:"seed",sales_agent:"Alex Kecha"});
+    for (let i=1;i<=16;i++) {
+      const id="case-"+String(i).padStart(2,"0");
+      example.order.push(head(id,11,11,i===1?"partial":"paid",{created_time:ms(11,i),total_fcy:240}));
+      example.order_details.push({_id:"l-"+id,order:{_id:id},sales_consultant:{_id:i<=13?"s":"seed"},
+        lineitem_sku:"S200M1XNAH",lineitem_quantity:1,lineitem_price_fcy:120});
+    }
+    example.order_details.push({_id:"l-seed-shared",order:{_id:"case-01"},sales_consultant:{_id:"seed"},
+      lineitem_sku:"S200P1XXAH",lineitem_quantity:1,lineitem_price_fcy:40});
+    example.payment_invoice.push({_id:"share-pi",pi_no:"PI-123",order:[{_id:"case-01"}],status:"option_b5a984e0a86"});
+    example.commercial_invoice.push({_id:"share-ci",ci_no:"CI-123",order:{_id:"case-01"}});
+
+    const path="/api/finance/rules/staff";
+    assert.equal((await call(path)).items.find(r=>r.staff_name==="Alex Kecha").configured,false);
+    assert.equal((await call(orders)).total,0);
+    await call(path,staff("s","2026-01-01"));
+    assert.deepEqual((await call("/api/finance/meta")).staff.map(r=>r.staff_id),["s"]);
+    assert.equal((await call(orders)).pages,null);
+    await drive({});
+    const p1=await call(orders),p2=await call(orders+"&page=2");
+    assert.deepEqual([p1.total,p1.pages,p1.items.length,p2.items.length],[13,2,12,1]);
+    const shared=p2.items[0];
+    assert.equal(shared.order_id,"case-01");
+    assert.deepEqual(shared.commissions.map(c=>c.staff_id),["s"]);
+    assert.equal(shared.commissions[0].payment_status,"partial");
+    assert.equal(shared.commissions[0].eligible,0);
+    const detail=await call("/api/finance/orders/case-01?invoices=0");
+    assert.deepEqual(detail.lines.map(l=>l.consultant_id),["s"]);
+    assert.equal(detail.order.total_fcy,null);
+    assert.equal(detail.payment_invoices.length,0);
+    const invoices=await call("/api/finance/orders/case-01/invoices");
+    assert.deepEqual(invoices.payment_invoices.map(r=>[r.pi_no,r.payment_status]),[["PI-123","paid"]]);
+    assert.equal(invoices.commercial_invoices[0].ci_no,"CI-123");
+    assert.equal((await req("/api/finance/orders/case-14/invoices")).status,404);
+    assert.equal((await call(orders+"&staff_id=seed")).total,0);
+    const baseSummary=await call("/api/finance/overview?period=2026-11");
+
+    await call(path,staff("seed","2026-11-01",.2));
+    assert.equal((await call(orders)).total,16);
+    assert.equal((await call(orders+"&staff_id=seed")).total,4);
+    assert.deepEqual((await call("/api/finance/orders/case-01?invoices=0")).commissions.map(c=>c.staff_id).sort(),["s","seed"]);
+    assert.equal((await call("/api/finance/overview?period=2026-11")).preview.phase,"work");
+    await drive({});
+    const summary=await call("/api/finance/overview?period=2026-11");
+    const settlements=await call("/api/finance/settlements?period=2026-11");
+    assert.deepEqual(summary.batches,settlements.items);
+    assert.ok(!baseSummary.batches.some(r=>r.staff_id==="seed"));
+    assert.ok(summary.batches.some(r=>r.staff_id==="seed"));
+    assert.equal((await req(path,staff("seed","2026-11-01",.3))).status,409);
+
+    await call(path,staff("seed","2026-11-10",.3,{effective_to:"2026-11-14"}));
+    assert.equal((await call(orders+"&staff_id=seed")).total,2,"expired latest version must not fall back");
+    assert.equal((await call("/api/finance/orders/case-01?invoices=0")).commissions.find(c=>c.staff_id==="seed").rate,.2);
+    assert.equal((await call("/api/finance/orders/case-14?invoices=0")).commissions[0].rate,.3);
+    assert.equal((await req("/api/finance/orders/case-15")).status,404);
+    await call(path,{staff_id:"seed",effective_from:"2026-11-10",effective_to:"2026-11-13",end_version:true});
+    assert.equal((await call(orders+"&staff_id=seed")).total,1);
+
+    await drive({q:"case-01"});
+    const searched=await call("/api/finance/orders?period=2026-09&q=case-01");
+    assert.equal(searched.total,1);
+    assert.equal(searched.items[0].order_id,"case-01");
+  } finally {
+    Object.assign(example,baseline);
+    Date.now=realNow;
+    globalThis.fetch=savedFetch;
   }
 });

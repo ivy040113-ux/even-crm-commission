@@ -95,6 +95,7 @@ td.wrap, th.wrap { white-space: normal; min-width: 170px; }
 .pill.locked { background: var(--warn-soft); color: var(--warn); }
 .order-row { cursor: pointer; }
 .order-row:hover { background: var(--surface); }
+.order-person { min-height: 26px; align-content: center; }
 .subtabs { display: flex; gap: 3px; border-bottom: 1px solid var(--border); margin-bottom: 17px; }
 .subtab { border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); padding: 9px 15px; font-size: 12px; }
 .subtab.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 650; }
@@ -106,6 +107,8 @@ td.wrap, th.wrap { white-space: normal; min-width: 170px; }
 .drawer-body { flex: 1; overflow: auto; padding: 19px 21px 35px; }
 .drawer-section { margin-bottom: 22px; }
 .drawer-section h3 { margin: 0 0 10px; font-size: 13px; }
+.order-invoices summary { cursor: pointer; font-weight: 650; }
+.invoice-results { margin-top: 9px; }
 .info-grid { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 10px; }
 .info-item { background: var(--bg); border-radius: 7px; padding: 10px 11px; min-width: 0; }
 .info-item label { display: block; color: var(--muted); font-size: 10px; margin-bottom: 3px; }

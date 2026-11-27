@@ -2,7 +2,7 @@ import assets from "site-assets";
 import brandLogo from "../web/even-realities.png";
 import brandIcon from "../web/even-realities-icon.png";
 import { AppError, configured, currentMonth, makeCRM, monthCheck, monthFilter, relativeMonth } from "./crm.js";
-import { all, directory, fxRows, getOrder, getOrders, one, receipts, rules, saveRule } from "./finance.js";
+import { all, configuredPeople, fxRows, getOrder, getOrders, one, orderInvoices, presetCoverage, receipts, rules, saveRule, staffRevision } from "./finance.js";
 import { batchAction, batchDetail, listAdjustments, manualAdjustment, startJob, stepJob } from "./settlements.js";
 import { advance, confirmPreview, listExceptions, overviewPreview, previewDetails, settlementPreview } from "./preview.js";
 import { exportPeriod } from "./excel.js";
@@ -25,7 +25,7 @@ async function readiness(env) {
     const [staff,orders]=await Promise.all([
       crm.query("sales_staff",{select:["_id"],size:1}),
       crm.query("order",{select:["_id"],size:1,conditions:monthFilter("created_time",currentMonth())}),
-      one(env.DB,"SELECT count(*) AS count FROM preview_month"),
+      one(env.DB,"SELECT count(staff_rev) AS count FROM preview_month"),
     ]);
     return json({ready:true,database:"ready",crm:"connected",has_staff:staff.items.length>0,has_current_orders:orders.items.length>0});
   } catch (error) {
@@ -41,9 +41,9 @@ async function get(crm,db,url,env) {
   const page=Math.max(1,Math.min(10000,Number.parseInt(q.get("page"),10)||1));
   if (path==="/api/health") return {ok:true,has_credentials:configured(env),source:"飞书 CRM API"};
   if (path==="/api/finance/meta") {
-    const data=await directory(crm);
+    const [staff,revision]=await Promise.all([configuredPeople(db),staffRevision(db)]);
     const current=currentMonth();
-    return {current,periods:Array.from({length:24},(_,i)=>relativeMonth(current,-i)),staff:data.staff};
+    return {current,periods:Array.from({length:24},(_,i)=>relativeMonth(current,-i)),staff,revision};
   }
   if (path==="/api/finance/overview") return overviewPreview(db,monthCheck(period));
   if (path==="/api/finance/settlements") {
@@ -57,12 +57,21 @@ async function get(crm,db,url,env) {
     if (!q.has("period")) q.set("period",period);
     return path.endsWith("/exceptions")?listExceptions(db,q):getOrders(crm,db,q);
   }
+  const invoice=path.match(/^\/api\/finance\/orders\/([^/]+)\/invoices$/);
+  if (invoice) {
+    const id=decodeURIComponent(invoice[1]);
+    await getOrder(crm,db,id,{includeInvoices:false});
+    return orderInvoices(crm,id);
+  }
   const order=path.match(/^\/api\/finance\/orders\/([^/]+)$/);
   if (order) return getOrder(crm,db,decodeURIComponent(order[1]),{includeInvoices:q.get("invoices")!=="0"});
-  if (path==="/api/finance/payments") return receipts(crm,"payments",page);
-  if (path==="/api/finance/after-sales") return receipts(crm,"after-sales",page);
+  if (path==="/api/finance/payments") return receipts(crm,db,"payments",page);
+  if (path==="/api/finance/after-sales") return receipts(crm,db,"after-sales",page);
   if (path==="/api/finance/refunds") return listAdjustments(db);
-  if (path==="/api/finance/rules/staff") return {items:(await rules(crm,db)).staffRules};
+  if (path==="/api/finance/rules/staff") {
+    const data=await rules(crm,db);
+    return {items:data.staffRules,directory:data.staff,revision:await staffRevision(db)};
+  }
   if (path==="/api/sku-rules") return {items:(await rules(crm,db)).skus};
   if (path==="/api/finance/fx") return {items:await fxRows(db,q.get("period"))};
   if (path==="/api/finance/audit") return {items:await all(db,"SELECT * FROM audit ORDER BY id DESC LIMIT 500")};
@@ -71,7 +80,7 @@ async function get(crm,db,url,env) {
 
 async function post(crm,db,path,body,actor) {
   if (path==="/api/finance/preview/confirm") return confirmPreview(crm,db,actor,body);
-  if (path==="/api/finance/preview/advance") return advance(crm,db,body.period,body.unassigned===true);
+  if (path==="/api/finance/preview/advance") return advance(crm,db,body.period,body.unassigned===true,body.orders);
   if (path==="/api/finance/settlements/generate") return startJob(crm,db,actor,body.period);
   if (path==="/api/finance/settlements/step") {
     if (typeof body.id!=="string"||!/^[a-f0-9-]{36}$/.test(body.id)) throw new AppError("月结任务编号无效");
@@ -80,7 +89,11 @@ async function post(crm,db,path,body,actor) {
   const action=path.match(/^\/api\/finance\/settlements\/(\d+)\/action$/);
   if (action) return batchAction(crm,db,actor,Number(action[1]),body);
   const review=path.match(/^\/api\/finance\/orders\/([^/]+)\/review$/);
-  if (review) return saveRule(db,crm,actor,"review",{...body,order_id:decodeURIComponent(review[1])});
+  if (review) {
+    const order_id=decodeURIComponent(review[1]);
+    await getOrder(crm,db,order_id,{includeInvoices:false});
+    return saveRule(db,crm,actor,"review",{...body,order_id});
+  }
   if (path==="/api/finance/refunds/manual") return manualAdjustment(crm,db,actor,body);
   if (path==="/api/finance/rules/staff") return saveRule(db,crm,actor,"staff",body);
   if (path==="/api/finance/rules/skus") return saveRule(db,crm,actor,"sku",body);
@@ -92,12 +105,19 @@ export default {
   async fetch(request,env) {
     const url=new URL(request.url);
     const {pathname:path}=url;
-    if (request.method==="GET"&&path==="/healthz") return readiness(env);
+    if (request.method==="GET"&&path==="/healthz") {
+      if (url.searchParams.get("check")!=="staff") return readiness(env);
+      try {
+        return json({ready:true,staff:await presetCoverage(makeCRM(env,{fresh:true}),env.DB)});
+      } catch (error) {
+        return json({ready:false,error:error instanceof AppError?error.message:"暂无法核对 CRM 销售"},503);
+      }
+    }
     // The owner-only Sites service identity can prepare computed views without financial write access.
     if (request.method==="POST"&&path==="/preview-tick"&&!request.headers.has("Origin")) {
       try {
         const body=await request.json();
-        return json(await advance(makeCRM(env,{fresh:true}),env.DB,body.period,body.unassigned===true));
+        return json(await advance(makeCRM(env,{fresh:true}),env.DB,body.period,body.unassigned===true,body.orders));
       } catch (error) {
         return json({error:error instanceof AppError?error.message:"预览暂时无法更新"},error.status||503);
       }
@@ -117,7 +137,8 @@ export default {
       const origin=request.headers.get("Origin");
       if (mutating&&origin&&origin!==url.origin) return json({error:"请求来源无效"},403);
       if (!env.DB) throw new AppError("站点云数据库尚未绑定",503);
-      const crm=makeCRM(env,{fresh:path.endsWith("/generate")||path.endsWith("/action")||path.endsWith("/advance")||path.endsWith("/confirm")});
+      const crm=makeCRM(env,{fresh:path.endsWith("/generate")||path.endsWith("/action")||path.endsWith("/advance")
+        ||path.endsWith("/confirm")||(mutating&&path==="/api/finance/rules/staff")});
       if (!mutating&&request.method!=="GET") return json({error:"请求方法不可用"},405);
       const result=mutating
         ? await post(crm,env.DB,path,await request.json(),actor)
