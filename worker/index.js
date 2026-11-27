@@ -1,4 +1,6 @@
 import assets from "site-assets";
+import brandLogo from "../web/even-realities.png";
+import brandIcon from "../web/even-realities-icon.png";
 import { AppError, configured, currentMonth, makeCRM, monthCheck, monthFilter, relativeMonth } from "./crm.js";
 import { all, directory, fxRows, getOrder, getOrders, one, receipts, rules, saveRule } from "./finance.js";
 import { batchAction, batchDetail, listAdjustments, manualAdjustment, startJob, stepJob } from "./settlements.js";
@@ -6,8 +8,13 @@ import { advance, confirmPreview, listExceptions, overviewPreview, previewDetail
 import { exportPeriod } from "./excel.js";
 
 const json = (body,status=200)=>Response.json(body,{status,headers:{"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}});
-const contentTypes={"/":"text/html; charset=utf-8","/app.js":"application/javascript; charset=utf-8","/styles.css":"text/css; charset=utf-8"};
-const staticNames={"/":"index.html","/app.js":"app.js","/styles.css":"styles.css"};
+const staticFiles={
+  "/":{body:assets["index.html"],type:"text/html; charset=utf-8"},
+  "/app.js":{body:assets["app.js"],type:"application/javascript; charset=utf-8"},
+  "/styles.css":{body:assets["styles.css"],type:"text/css; charset=utf-8"},
+  "/even-realities.png":{body:brandLogo,type:"image/png"},
+  "/even-realities-icon.png":{body:brandIcon,type:"image/png"},
+};
 
 // Sites protects this deployment with owner-only access. The probe also works
 // with a Sites service credential and never returns any CRM rows or counts.
@@ -95,8 +102,9 @@ export default {
         return json({error:error instanceof AppError?error.message:"预览暂时无法更新"},error.status||503);
       }
     }
-    if (request.method==="GET"&&Object.hasOwn(staticNames,path)) {
-      return new Response(assets[staticNames[path]],{headers:{"Content-Type":contentTypes[path],"Cache-Control":"private, no-store",
+    if (request.method==="GET"&&Object.hasOwn(staticFiles,path)) {
+      const {body,type}=staticFiles[path];
+      return new Response(body,{headers:{"Content-Type":type,"Cache-Control":"private, no-store",
         "X-Content-Type-Options":"nosniff",
         "Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'"}});
     }

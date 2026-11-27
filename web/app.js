@@ -190,16 +190,17 @@ function renderTrend() {
   const slot=(W-left-right)/data.length;
   const grid=[0,.5,1].map(p=>{
     const y=base-(base-top)*p;
-    return `<line x1="${left}" y1="${y}" x2="${W-right}" y2="${y}" stroke="#e5ecec"/><text x="${left-8}" y="${y+3}" text-anchor="end" fill="#506568" font-size="11">${fmt(max*p,0)}</text>`;
+    return `<line class="chart-grid" x1="${left}" y1="${y}" x2="${W-right}" y2="${y}"/><text class="chart-label" x="${left-8}" y="${y+3}" text-anchor="end" font-size="11">${fmt(max*p,0)}</text>`;
   }).join("");
   const bars=data.map((d,i)=>{
     const h=(base-top)*(d.value||0)/max, x=left+i*slot+slot/2;
     const status=d.error?"更新失败":d.source==="batch"?"批次快照":d.stale?"更新中":d.source==="crm"?"已核对":"待计算";
     const label=d.value===null?(d.error?"失败":"待算"):fmt(d.value);
     const title=`${d.period} · ${d.value===null?"":money(d.value,currency)+" · "}${status}`;
-    return `<g><title>${esc(title)}</title><rect x="${x-slot*.27}" y="${base-(d.value===null?2:Math.max(h,2))}" width="${slot*.54}" height="${d.value===null?2:Math.max(h,2)}" rx="4" fill="${d.value===null?"#d7e3e2":d.source==="batch"?"#76949b":"#1b857b"}"/>
-      <text x="${x}" y="${base-h-7}" text-anchor="middle" fill="#345956" font-size="10">${esc(label)}</text>
-      <text x="${x}" y="${base+21}" text-anchor="middle" fill="#506568" font-size="10">${esc(d.period.slice(2))}</text></g>`;
+    const barClass = d.value===null ? "pending" : d.source==="batch" ? "snapshot" : "";
+    return `<g><title>${esc(title)}</title><rect class="chart-bar ${barClass}" x="${x-slot*.27}" y="${base-Math.max(h,2)}" width="${slot*.54}" height="${Math.max(h,2)}" rx="3"/>
+      <text class="chart-value" x="${x}" y="${base-h-7}" text-anchor="middle" font-size="10">${esc(label)}</text>
+      <text class="chart-label" x="${x}" y="${base+21}" text-anchor="middle" font-size="10">${esc(d.period.slice(2))}</text></g>`;
   }).join("");
   $("#trendChart").innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="最近十二个月 ${esc(currency)} 可结算商品佣金">${grid}${bars}</svg>`;
 }

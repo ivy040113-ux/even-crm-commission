@@ -23,6 +23,7 @@ await build({
   format: 'esm',
   target: 'es2022',
   platform: 'browser',
+  loader: { '.png': 'binary' },
   plugins: [assetPlugin],
 });
 await mkdir('dist/.openai', { recursive: true });
