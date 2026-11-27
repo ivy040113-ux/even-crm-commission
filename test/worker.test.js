@@ -135,7 +135,9 @@ test("private Worker reads CRM directly and persists only settlement records",as
     const readiness=await fetchSite("/healthz");
     assert.equal(readiness.status,200);
     assert.deepEqual(Object.keys(await readiness.json()).sort(),["crm","database","has_current_orders","has_staff","ready"]);
-    assert.match(await (await fetchSite("/")).text(), /财务工作台/);
+    const home=await (await fetchSite("/")).text();
+    assert.match(home, /<h1 id="pageTitle">总览<\/h1>/);
+    assert.doesNotMatch(home, /应计不等于可支付|支付前须确认|从应计到付款/);
     const staff=await get("/api/finance/meta");
     assert.ok(staff.staff.some(person=>person.staff_id==="s"));
     await get("/api/finance/rules/staff",{staff_id:"s",staff_name:"测试员工",effective_from:"2020-01-01",

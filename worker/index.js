@@ -51,7 +51,7 @@ async function get(crm,db,url,env) {
     return path.endsWith("/exceptions")?listExceptions(db,q):getOrders(crm,db,q);
   }
   const order=path.match(/^\/api\/finance\/orders\/([^/]+)$/);
-  if (order) return getOrder(crm,db,decodeURIComponent(order[1]));
+  if (order) return getOrder(crm,db,decodeURIComponent(order[1]),{includeInvoices:q.get("invoices")!=="0"});
   if (path==="/api/finance/payments") return receipts(crm,"payments",page);
   if (path==="/api/finance/after-sales") return receipts(crm,"after-sales",page);
   if (path==="/api/finance/refunds") return listAdjustments(db);

@@ -318,14 +318,14 @@ function creditNote(r) {
     created_at:dateMs(r._createdAt),updated_at:dateMs(r._updatedAt)};
 }
 
-export async function getOrder(crm,db,id) {
+export async function getOrder(crm,db,id,{includeInvoices=true}={}) {
   const {items}=await crm.query("order",{conditions:[condition("order","_id",id)],size:2});
   if (!items.length) throw new AppError("订单不存在",404);
   const [detail]=await hydrate(crm,db,items,{customerNames:true});
   const [cis,pis,linked]=await Promise.all([
-    crm.related("commercial_invoice","order",[id]),
-    crm.query("payment_invoice",{conditions:[condition("payment_invoice","order",{_id:id},"contains")]}).then(x=>x.items)
-      .catch(error=>{ if (!error.message?.includes("k_ec_000015")) throw error; return []; }),
+    includeInvoices?crm.related("commercial_invoice","order",[id]):[],
+    includeInvoices?crm.query("payment_invoice",{conditions:[condition("payment_invoice","order",{_id:id},"contains")]}).then(x=>x.items)
+      .catch(error=>{ if (!error.message?.includes("k_ec_000015")) throw error; return []; }):[],
     all(db,`SELECT b.*, j.data AS item FROM batch b JOIN job_item j ON j.job_id=b.job_id AND j.staff_id=b.staff_id
       WHERE j.order_id=? AND j.eligible=1 ORDER BY b.period DESC`,id),
   ]);

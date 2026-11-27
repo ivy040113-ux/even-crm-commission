@@ -9,114 +9,67 @@
 <body>
   <aside class="sidebar">
     <div class="brand">
-      <div class="brand-mark">佣</div>
-      <div><div class="brand-title">CRM 佣金结算</div><div class="brand-sub">财务月度工作系统</div></div>
+      <div class="brand-mark" aria-hidden="true">佣</div>
+      <div class="brand-title">佣金结算</div>
     </div>
     <nav class="nav">
-      <button class="nav-item active" data-tab="dashboard"><span>01</span>财务工作台</button>
-      <button class="nav-item" data-tab="settlements"><span>02</span>月度结算</button>
-      <button class="nav-item" data-tab="orders"><span>03</span>订单佣金</button>
-      <button class="nav-item" data-tab="payments"><span>04</span>回款与售后</button>
-      <button class="nav-item" data-tab="exceptions"><span>05</span>异常中心</button>
-      <button class="nav-item" data-tab="rules"><span>06</span>规则与基础数据</button>
+      <button class="nav-item active" data-tab="dashboard">总览</button>
+      <button class="nav-item" data-tab="settlements">月度结算</button>
+      <button class="nav-item" data-tab="orders">订单佣金</button>
+      <button class="nav-item" data-tab="exceptions">异常中心</button>
+      <button class="nav-item" data-tab="rules">计佣规则</button>
     </nav>
-    <div class="sidebar-foot">
-      <div class="side-note">应计不等于可支付<br>支付前须确认、锁定并登记</div>
-      <div id="envBadge" class="env-badge">检查环境中…</div>
-    </div>
   </aside>
 
   <main class="main">
     <header class="topbar">
-      <div><h1 id="pageTitle">财务工作台</h1><p id="pageSubtitle" class="page-subtitle">从应计到付款，一期一结、逐单可追溯</p></div>
+      <h1 id="pageTitle">总览</h1>
       <div class="top-actions">
-        <label class="period-picker">结算期间 <input id="globalPeriod" class="input" type="month" /></label>
-        <button id="btnRefresh" class="btn btn-primary">刷新视图</button>
+        <label id="periodPicker" class="period-picker"><span id="periodLabel">结算月</span><input id="globalPeriod" class="input" type="month" required /></label>
+        <button id="btnRefresh" class="btn">刷新</button>
       </div>
     </header>
-    <section id="alertBox" class="alert hidden" role="status"></section>
-
     <section class="tab-panel active" data-panel="dashboard">
       <div id="dashboardTiles" class="grid tiles"></div>
-      <div class="dashboard-grid">
-        <div class="card">
-          <div class="card-head trend-head"><div><h2>可结算商品佣金趋势</h2><p class="card-sub">按最终全额回款月 · 近 12 个月</p></div><label>订单原币 <select id="trendCurrency" class="input"><option value="USD">USD</option></select></label></div>
-          <div id="trendChart" class="chart-box"></div>
-          <p id="trendStatus" class="card-sub" aria-live="polite">金额为商品佣金，签约费单独计算。</p>
-        </div>
-        <div class="card">
-          <div class="card-head"><div><h2>本月财务动作</h2><p class="card-sub">从实时预览到支付登记</p></div></div>
-          <div id="workflowSteps" class="workflow-steps"></div>
-        </div>
-      </div>
       <div class="card">
-        <div class="card-head"><div><h2>本期结算批次</h2><p class="card-sub">金额按销售结算币种分别列示，不跨币种相加</p></div><button class="btn btn-mini" data-action="go-settlements">进入月度结算</button></div>
-        <div class="table-wrap"><table id="dashboardBatches"></table></div>
-      </div>
-      <div class="card">
-        <div class="card-head"><div><h2>优先处理异常</h2><p class="card-sub">未解决异常不会静默进入自动付款</p></div><button class="btn btn-mini" data-action="go-exceptions">查看全部</button></div>
-        <div id="dashboardExceptions" class="exception-list"></div>
+        <div class="card-head trend-head"><h2>可结算商品佣金趋势</h2><label>订单原币 <select id="trendCurrency" class="input"><option value="USD">USD</option></select></label></div>
+        <div id="trendChart" class="chart-box table-wrap"></div>
+        <p id="trendStatus" class="card-sub" aria-live="polite" hidden></p>
       </div>
     </section>
 
     <section class="tab-panel" data-panel="settlements">
-      <div class="settlement-banner">
-        <div><span class="eyebrow">MONTHLY SETTLEMENT</span><h2 id="settlementPeriodTitle">本月结算</h2><p>按订单头的付款状态和最终回款日期判断结算资格，仅纳入所选月份全额回款的合格订单。</p></div>
-        <div class="banner-actions"><button class="btn" data-action="export-period">导出批次 Excel</button></div>
-      </div>
-      <div class="status-guide"><span>实时预览</span><i></i><span>财务确认</span><i></i><span>锁定金额</span><i></i><span>登记支付</span></div>
       <div class="card">
         <div class="toolbar">
-          <select id="settlementStatus" class="input"><option value="">全部状态</option><option value="preview">实时预览</option><option value="draft">旧草稿</option><option value="confirmed">已确认</option><option value="locked">已锁定</option><option value="paid">已支付</option></select>
-          <select id="settlementStaff" class="input"><option value="">全部销售</option></select>
-          <button class="btn" data-action="load-settlements">查询</button>
+          <select id="settlementStatus" class="input" aria-label="结算状态"><option value="">全部状态</option><option value="preview">实时预览</option><option value="draft">旧草稿</option><option value="confirmed">已确认</option><option value="locked">已锁定</option><option value="paid">已支付</option></select>
+          <select id="settlementStaff" class="input" aria-label="销售"><option value="">全部销售</option></select>
           <span id="settlementCount" class="muted toolbar-note"></span>
+          <button class="btn" data-action="open-adjustments">退款冲减</button>
+          <button class="btn" data-action="export-period">导出 Excel</button>
         </div>
-        <p id="settlementFreshness" class="card-sub" aria-live="polite"></p>
+        <p id="settlementFreshness" class="card-sub" aria-live="polite" hidden></p>
         <div class="table-wrap"><table id="settlementsTable"></table></div>
       </div>
     </section>
 
     <section class="tab-panel" data-panel="orders">
       <div class="card">
-        <div class="card-head"><div><h2>订单佣金台账</h2><p class="card-sub">应计、回款资格、退款与入批次状态一屏核对</p></div><span id="ordersCount" class="muted"></span></div>
         <div class="toolbar">
-          <input id="orderSearch" class="input wide" placeholder="订单号 / CRM ID / 邮箱" />
-          <select id="orderKind" class="input"><option value="">首包＋Reorder</option><option value="first">首包</option><option value="reorder">Reorder</option><option value="after_sales">售后单</option><option value="test">测试单</option></select>
-          <select id="orderStaff" class="input"><option value="">全部销售</option></select>
-          <input id="orderPaidMonth" class="input" type="month" title="最终全额回款月" />
-          <select id="orderEligible" class="input"><option value="">全部结算资格</option><option value="1">可结算</option><option value="0">暂不可结算</option></select>
-          <label class="check"><input id="orderException" type="checkbox" />仅看异常</label>
+          <input id="orderSearch" class="input wide" placeholder="搜索订单号" aria-label="搜索订单" />
+          <select id="orderKind" class="input" aria-label="订单类型"><option value="">全部类型</option><option value="first">首包</option><option value="reorder">Reorder</option></select>
+          <select id="orderStaff" class="input" aria-label="销售"><option value="">全部销售</option></select>
           <button class="btn" data-action="load-orders">查询</button>
+          <span id="ordersCount" class="muted toolbar-note"></span>
         </div>
         <div class="table-wrap"><table id="ordersTable"></table></div>
         <div class="pager"><button class="btn btn-mini" data-action="orders-prev">上一页</button><span id="ordersPage" class="muted"></span><button class="btn btn-mini" data-action="orders-next">下一页</button></div>
       </div>
     </section>
 
-    <section class="tab-panel" data-panel="payments">
-      <div class="subtabs">
-        <button class="subtab active" data-payment-tab="invoices">付款发票</button>
-        <button class="subtab" data-payment-tab="aftersales">售后与 Credit Note</button>
-        <button class="subtab" data-payment-tab="adjustments">退款冲减台账</button>
-      </div>
-      <div id="paymentInvoices" class="payment-panel">
-        <div class="card"><div class="card-head"><div><h2>付款发票</h2><p class="card-sub">供财务核对，佣金结算以订单头回款信息为准</p></div><span id="invoiceCount" class="muted"></span></div><div class="table-wrap"><table id="invoicesTable"></table></div><div class="pager"><button class="btn btn-mini" data-action="invoice-prev">上一页</button><span id="invoicePage" class="muted"></span><button class="btn btn-mini" data-action="invoice-next">下一页</button></div></div>
-      </div>
-      <div id="paymentAftersales" class="payment-panel hidden">
-        <div class="card"><div class="card-head"><div><h2>售后单</h2><p class="card-sub">售后记录明确标记，退款佣金须关联原订单</p></div></div><div class="table-wrap"><table id="afterSalesTable"></table></div></div>
-        <div class="card"><div class="card-head"><h2>Credit Note</h2></div><div class="table-wrap"><table id="creditNotesTable"></table></div><div class="pager"><button class="btn btn-mini" data-action="aftersales-prev">上一页</button><span id="afterSalesPage" class="muted"></span><button class="btn btn-mini" data-action="aftersales-next">下一页</button></div></div>
-      </div>
-      <div id="paymentAdjustments" class="payment-panel hidden">
-        <div class="card"><div class="card-head"><div><h2>退款与跨月冲减</h2><p class="card-sub">不改历史批次；不足冲减的余额继续结转</p></div></div><div class="table-wrap"><table id="adjustmentsTable"></table></div></div>
-      </div>
-    </section>
-
     <section class="tab-panel" data-panel="exceptions">
       <div class="card">
-        <div class="card-head"><div><h2>异常与人工复核</h2><p class="card-sub">配置异常、缺失回款日期和未分摊退款集中处理</p></div><span id="exceptionsCount" class="muted"></span></div>
-        <div class="toolbar"><input id="exceptionSearch" class="input wide" placeholder="订单号 / CRM ID" /><select id="exceptionType" class="input" aria-label="异常分类"><option value="">全部分类</option><option value="order">订单与商品</option><option value="rules">人员与结算规则</option><option value="payments">回款待核对</option><option value="refunds">退款与调整</option></select><button class="btn" data-action="load-exceptions">查询</button></div>
-        <p id="exceptionFreshness" class="card-sub" aria-live="polite"></p>
+        <div class="toolbar"><input id="exceptionSearch" class="input wide" placeholder="搜索订单号" aria-label="搜索异常订单" /><select id="exceptionType" class="input" aria-label="异常分类"><option value="">全部分类</option><option value="order">订单与商品</option><option value="rules">人员与结算规则</option><option value="payments">回款待核对</option><option value="refunds">退款与调整</option></select><button class="btn" data-action="load-exceptions">查询</button><span id="exceptionsCount" class="muted toolbar-note"></span></div>
+        <p id="exceptionFreshness" class="card-sub" aria-live="polite" hidden></p>
         <div class="table-wrap"><table id="exceptionsTable"></table></div>
         <div class="pager"><button class="btn btn-mini" data-action="exceptions-prev">上一页</button><span id="exceptionsPage" class="muted"></span><button class="btn btn-mini" data-action="exceptions-next">下一页</button></div>
       </div>
@@ -126,35 +79,29 @@
       <div class="subtabs">
         <button class="subtab active" data-rule-tab="staff">人员费率</button>
         <button class="subtab" data-rule-tab="fx">月度汇率</button>
-        <button class="subtab" data-rule-tab="skus">SKU 计佣规则</button>
-        <button class="subtab" data-rule-tab="audit">审计日志</button>
       </div>
       <div id="ruleStaff" class="rule-panel">
-        <div class="card"><div class="card-head"><div><h2>销售人员费率与结算币种</h2><p class="card-sub">按订单日期匹配费率；离职前订单在离职后全额回款仍结算</p></div><button class="btn btn-primary" data-action="new-staff-rule">新增规则</button></div><div class="table-wrap"><table id="staffRulesTable"></table></div></div>
+        <div class="card"><div class="toolbar"><button class="btn btn-primary" data-action="new-staff-rule">新增费率</button></div><div class="table-wrap"><table id="staffRulesTable"></table></div></div>
       </div>
       <div id="ruleFx" class="rule-panel hidden">
-        <div class="card"><div class="card-head"><div><h2>录入月度汇率</h2><p class="card-sub">取结算月上月最后一个工作日的中行中间价；以 100 外币折合人民币录入</p></div></div>
+        <div class="card"><div class="card-head"><h2>录入汇率</h2></div>
           <form id="fxForm" class="form-grid compact-form">
             <label>适用结算月<input name="period" class="input" type="month" required /></label>
             <label>币种<input name="currency" class="input" list="fxCurrencies" pattern="[A-Za-z]{3}" maxlength="3" required placeholder="三位币种代码" /><datalist id="fxCurrencies"><option value="USD"><option value="EUR"><option value="GBP"></datalist></label>
             <label>100 外币折 CNY<input name="quote_cny" class="input" type="number" step="0.0001" min="0.0001" required placeholder="如 784.51" /></label>
-            <label>汇率日期<input name="rate_date" class="input" type="date" required /></label>
+            <label title="结算月上月最后一个工作日">汇率日期<input name="rate_date" class="input" type="date" required /></label>
             <label class="span-2">来源<input name="source_name" class="input" value="中国银行外汇牌价" required /></label>
             <div class="form-actions"><button class="btn btn-primary" type="submit">保存汇率</button></div>
           </form>
         </div>
-        <div class="card"><div class="card-head"><h2>汇率快照</h2><span class="muted">批次生成后保留当时快照</span></div><div class="table-wrap"><table id="fxTable"></table></div></div>
+        <div class="card"><div class="card-head"><h2>汇率记录</h2></div><div class="table-wrap"><table id="fxTable"></table></div></div>
       </div>
-      <div id="ruleSkus" class="rule-panel hidden">
-        <div class="card"><div class="card-head"><div><h2>SKU 计佣边界</h2><p class="card-sub">计佣与不计佣分区展示；首包 RF 由首包引擎单独覆盖</p></div><input id="skuSearch" class="input" placeholder="搜索 SKU / 类别" /></div><div id="skuGroups"></div></div>
-      </div>
-      <div id="ruleAudit" class="rule-panel hidden"><div class="card"><div class="card-head"><h2>财务操作审计</h2><span class="muted">最近 500 条</span></div><div class="table-wrap"><table id="auditTable"></table></div></div></div>
     </section>
   </main>
 
   <div id="drawerOverlay" class="drawer-overlay hidden" data-action="close-drawer"></div>
   <aside id="detailDrawer" class="drawer hidden" aria-label="详情">
-    <div class="drawer-head"><div><span id="drawerEyebrow" class="eyebrow">DETAIL</span><h2 id="drawerTitle">详情</h2></div><button class="icon-btn" data-action="close-drawer" aria-label="关闭">×</button></div>
+    <div class="drawer-head"><h2 id="drawerTitle">详情</h2><button class="icon-btn" data-action="close-drawer" aria-label="关闭">×</button></div>
     <div id="drawerBody" class="drawer-body"></div>
   </aside>
   <div id="toast" class="toast hidden"></div>
