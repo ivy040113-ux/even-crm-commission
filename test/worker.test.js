@@ -53,6 +53,7 @@ function output(data) {return Response.json({code:0,data});}
 function readValue(v) {return v && typeof v==="object"&&!Array.isArray(v)?v._id:v;}
 async function dummyFetch(url,options) {
   assert.ok(options.signal instanceof AbortSignal);
+  assert.equal(options.redirect,"manual");
   const endpoint=new URL(url);
   assert.equal(endpoint.hostname,"ae-openapi.feishu.cn");
   const body=JSON.parse(options.body);
@@ -151,4 +152,22 @@ test("private Worker reads CRM directly and persists only settlement records",as
     assert.equal((await get(path+"/action",{action:"lock"})).status,"locked");
     assert.equal((await get(path+"/action",{action:"pay",payment_ref:"local-test-record"})).status,"paid");
   } finally {globalThis.fetch=oldFetch;AbortSignal.timeout=oldTimeout;}
+});
+
+test("CRM redirects are refused without forwarding credentials",async()=>{
+  const oldFetch=globalThis.fetch;
+  const calls=[];
+  globalThis.fetch=async (url, options)=>{
+    calls.push(url);
+    assert.equal(options.redirect,"manual");
+    return new Response(null,{status:307,headers:{Location:"https://untrusted.example/"}});
+  };
+  try {
+    const env={DB:sqlite(),CRM_CLIENT_ID:"only-test-id",CRM_CLIENT_SECRET:"only-test-secret"};
+    const response=await worker.fetch(new Request("https://unit.invalid/healthz"),env);
+    assert.equal(response.status,502);
+    assert.match((await response.json()).error,/意外的跳转/);
+    assert.ok(calls.length>0);
+    assert.ok(calls.every(url=>new URL(url).hostname==="ae-openapi.feishu.cn"));
+  } finally {globalThis.fetch=oldFetch;}
 });

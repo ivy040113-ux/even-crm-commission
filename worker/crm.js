@@ -97,7 +97,8 @@ async function fetchJson(url, headers, body) {
   const timer = setTimeout(() => controller.abort(), 12000);
   try {
     const resp = await fetch(url, {method:"POST",headers:{"Content-Type":"application/json",...headers},
-      body:JSON.stringify(body),signal:controller.signal,redirect:"error"});
+      body:JSON.stringify(body),signal:controller.signal,redirect:"manual"});
+    if (resp.status>=300 && resp.status<400) throw new AppError("飞书 CRM 返回了意外的跳转响应",502);
     if (!resp.ok) throw new AppError(`飞书 CRM 请求失败 (HTTP ${resp.status})`,502);
     try {
       return await resp.json();
