@@ -115,7 +115,7 @@ async function dummyFetch(url,options) {
     Object.fromEntries(body.select.filter(k=>Object.hasOwn(r,k)).map(k=>[k,r[k]]))),total:records.length});
 }
 
-test("private Worker reads CRM directly and persists only settlement records",async()=>{
+test("private Worker computes and exports monthly commissions without a batch",async()=>{
   const oldFetch=globalThis.fetch;
   const oldTimeout=AbortSignal.timeout;
   globalThis.fetch=dummyFetch;
@@ -166,22 +166,27 @@ test("private Worker reads CRM directly and persists only settlement records",as
     assert.equal((await get("/api/finance/payments")).items.length,1);
     assert.equal((await get("/api/finance/after-sales")).items.length,0);
     assert.ok((await get("/api/finance/audit")).items.length);
-    let job=await get("/api/finance/settlements/generate",{period:"2026-11"});
-    while (!job.done) job=await get("/api/finance/settlements/step",{id:job.id});
-    const {items:[batch]}=await get("/api/finance/settlements?period=2026-11");
-    assert.equal(batch.payable_amount,19.7);
-    const path="/api/finance/settlements/"+batch.batch_id;
-    const saved=await get(path);
-    assert.deepEqual(saved.lines.map(x=>x.order_id).sort(),["current","line"]);
-    const zip=unzipSync(new Uint8Array(await (await fetchSite("/api/finance/settlements/export?period=2026-11")).arrayBuffer()));
+    const route="/api/finance/settlements?period=2026-11";
+    for (let i=0;i<50;i++) {
+      const step=await get("/api/finance/preview/advance",{period:"2026-11"});
+      assert.equal(step.phase?.error||null,null);
+      if ((await get(route)).preview.phase==="ready") break;
+    }
+    const {items:[result],preview}=await get(route);
+    assert.equal(preview.phase,"ready");
+    assert.equal(result.payable_amount,19.7);
+    const statement=await get("/api/finance/preview/orders?period=2026-11&staff_id=s&currency=EUR");
+    assert.deepEqual(statement.items.map(x=>x.order_id).sort(),["current","line"]);
+    const exported=await fetchSite("/api/finance/settlements/export?period=2026-11");
+    assert.equal(exported.status,200);
+    const zip=unzipSync(new Uint8Array(await exported.arrayBuffer()));
     assert.match(strFromU8(zip["xl/workbook.xml"]),/销售汇总.*订单明细.*商品明细.*汇率与口径/);
     assert.match(strFromU8(zip["xl/worksheets/sheet3.xml"]),/>105</);
-    example.order.find(x=>x._id==="current").financial_status_1="partial";
-    assert.equal((await fetchSite(path+"/action",{action:"confirm"})).status,400);
-    example.order.find(x=>x._id==="current").financial_status_1="paid";
-    assert.equal((await get(path+"/action",{action:"confirm"})).status,"confirmed");
-    assert.equal((await get(path+"/action",{action:"lock"})).status,"locked");
-    assert.equal((await get(path+"/action",{action:"pay",payment_ref:"local-test-record"})).status,"paid");
+    assert.doesNotMatch(strFromU8(zip["xl/worksheets/sheet1.xml"]),/支付编号|已确认/);
+    for (const old of ["/api/finance/settlements/generate","/api/finance/settlements/step","/api/finance/preview/confirm","/api/finance/settlements/8/action"]) {
+      assert.equal((await fetchSite(old,{period:"2026-11",action:"pay",payment_ref:"test"})).status,410);
+    }
+    assert.equal(env.DB.prepare("SELECT count(*) AS n FROM batch").bind().first().n,0);
   } finally {globalThis.fetch=oldFetch;AbortSignal.timeout=oldTimeout;}
 });
 
@@ -283,17 +288,21 @@ test("automatic preview produces independent history, scoped issues, and immutab
     example.order_details_discount[0].presentment_money_amount=18;
     now+=62000;
     const denied=await req("/api/finance/preview/confirm",{period:"2026-11",staff_id:"s",version:month.preview.version});
-    assert.equal(denied.status,409);
+    assert.equal(denied.status,410);
     await drive();
     const changed=await call(overview);
     assert.equal(changed.trend.find(x=>x.period==="2026-10").amounts.EUR,21);
     assert.equal(changed.trend.find(x=>x.period==="2026-11").amounts.EUR,8.2);
-    const recalculated=await call(route);
-    const confirmed=await call("/api/finance/preview/confirm",{period:"2026-11",staff_id:"s",version:recalculated.preview.version});
-    const batch="/api/finance/settlements/"+confirmed.batch_id;
+    const result=(await call(route)).items.find(row=>row.staff_id==="s");
+    const stored=DB.prepare("SELECT data FROM preview_item WHERE period='2026-11' AND order_id='line' AND staff_id='s'").bind().first();
+    DB.prepare("INSERT INTO job(id,period,status,ids,actor,created_at,config) VALUES('past','2026-11','completed','[]','owner',?,'{}')").bind(now).run();
+    DB.prepare("INSERT INTO job_item(job_id,order_id,staff_id,eligible,data) VALUES('past','line','s',1,?)").bind(stored.data).run();
+    const archived=DB.prepare("INSERT INTO batch(period,staff_id,status,job_id,currency,data) VALUES('2026-11','s','locked','past','EUR',?)")
+      .bind(JSON.stringify(result)).run().meta.lastInsertRowid;
+    const batch="/api/finance/settlements/"+archived;
     assert.equal((await call(batch)).batch.payable_amount,8.2);
     assert.equal(DB.prepare("SELECT count(*) AS n FROM batch WHERE period='2026-10'").bind().first().n,0);
-    await call(batch+"/action",{action:"lock"});
+    assert.equal((await req(batch+"/action",{action:"pay",payment_ref:"test"})).status,410);
     await call("/api/finance/rules/staff",{...staff("s"),reorder_rate:.2});
     example.order_details.find(x=>x._id==="l-line").lineitem_price_fcy=70;
     example.order_details.find(x=>x._id==="l-line")._updatedAt=now+150;
@@ -305,6 +314,30 @@ test("automatic preview produces independent history, scoped issues, and immutab
     assert.equal(saved.batch.status,"locked");
     assert.equal(saved.lines[0].amount,8.2);
     assert.equal(saved.lines[0].commission_rule.reorder_rate,.1);
+    assert.equal((await call(route)).items.find(row=>row.staff_id==="s").payable_amount,12.2);
+    await call("/api/finance/refunds/manual",{order_id:"old",event_month:"2026-10",staff_id:"s",amount:25,reason:"测试退款调整"});
+    await drive();
+    const october=(await call("/api/finance/settlements?period=2026-10")).items.find(row=>row.staff_id==="s");
+    const november=(await call(route)).items.find(row=>row.staff_id==="s");
+    assert.deepEqual([october.payable_amount,october.adjustment_amount,october.pending_offset],[0,-21,4]);
+    assert.deepEqual([november.payable_amount,november.adjustment_amount,november.pending_offset],[8.2,-4,0]);
+    const original=DB.prepare("SELECT data FROM preview_item WHERE period='2026-10' AND order_id='old' AND staff_id='s'").bind().first();
+    DB.prepare("INSERT INTO job(id,period,status,ids,actor,created_at,config) VALUES('paid-legacy','2026-10','completed','[]','owner',?,'{}')")
+      .bind(ms(10,28)).run();
+    DB.prepare("INSERT INTO job_item(job_id,order_id,staff_id,eligible,data) VALUES('paid-legacy','old','s',1,?)")
+      .bind(original.data).run();
+    DB.prepare("INSERT INTO batch(period,staff_id,status,job_id,currency,data) VALUES('2026-10','s','paid','paid-legacy','EUR',?)")
+      .bind(JSON.stringify({...october,locked_at:ms(10,28)})).run();
+    example.credit_note.push({_id:"late-credit",status:"active",_createdAt:ms(11,13),_updatedAt:now+150});
+    example.refund_details.push({_id:"late-refund",order_no:{_id:"old"},lookup_1e244ada11f:{_id:"late-credit"},
+      sku:"S200M1XNAH",qty:1,_createdAt:ms(11,13),_updatedAt:now+150});
+    now+=62000;
+    await drive();
+    const octAfterRefund=(await call("/api/finance/settlements?period=2026-10")).items.find(row=>row.staff_id==="s");
+    const novAfterRefund=(await call(route)).items.find(row=>row.staff_id==="s");
+    assert.equal(octAfterRefund.original_amount,21);
+    assert.equal(novAfterRefund.payable_amount,2.95);
+    assert.deepEqual(novAfterRefund.adjustments.map(a=>a.applied).sort((a,b)=>a-b),[4,5.25]);
   } finally {
     Object.assign(example,baseline);
     Date.now=realNow;
@@ -554,7 +587,7 @@ test("starter kit checks apply to OP first orders and hold only unresolved kit d
     DB.prepare("DELETE FROM preview_control WHERE id='starter_kit_policy'").bind().run();
     const stale=await call(route);
     assert.equal(stale.preview.phase,"work");
-    assert.equal(stale.items[0].can_confirm,false);
+    await call("/api/finance/settlements/export?period=2026-11",null,409);
     await drive();
     const updated=await call(route);
     assert.ok(updated.preview.version>before.preview.version);

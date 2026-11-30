@@ -3,8 +3,8 @@ import brandLogo from "../web/even-realities.png";
 import brandIcon from "../web/even-realities-icon.png";
 import { AppError, configured, currentMonth, makeCRM, monthCheck, monthFilter, relativeMonth } from "./crm.js";
 import { all, configuredPeople, fxRows, getOrder, getOrders, one, orderInvoices, presetCoverage, receipts, rules, saveRule, staffRevision, staffRuleHistory } from "./finance.js";
-import { batchAction, batchDetail, listAdjustments, manualAdjustment, startJob, stepJob } from "./settlements.js";
-import { advance, confirmPreview, listExceptions, overviewPreview, previewDetails, settlementPreview } from "./preview.js";
+import { batchDetail, listAdjustments, manualAdjustment } from "./settlements.js";
+import { advance, listExceptions, overviewPreview, previewDetails, settlementPreview } from "./preview.js";
 import { exportPeriod } from "./excel.js";
 
 const json = (body,status=200)=>Response.json(body,{status,headers:{"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}});
@@ -80,15 +80,10 @@ async function get(crm,db,url,env) {
 }
 
 async function post(crm,db,path,body,actor) {
-  if (path==="/api/finance/preview/confirm") return confirmPreview(crm,db,actor,body);
   if (path==="/api/finance/preview/advance") return advance(crm,db,body.period,body.unassigned===true,body.orders);
-  if (path==="/api/finance/settlements/generate") return startJob(crm,db,actor,body.period);
-  if (path==="/api/finance/settlements/step") {
-    if (typeof body.id!=="string"||!/^[a-f0-9-]{36}$/.test(body.id)) throw new AppError("月结任务编号无效");
-    return stepJob(crm,db,body.id);
+  if (path==="/api/finance/preview/confirm"||/^\/api\/finance\/settlements\/(generate|step|\d+\/action)$/.test(path)) {
+    throw new AppError("月度结算已改为自动计算，请刷新页面查看",410);
   }
-  const action=path.match(/^\/api\/finance\/settlements\/(\d+)\/action$/);
-  if (action) return batchAction(crm,db,actor,Number(action[1]),body);
   const review=path.match(/^\/api\/finance\/orders\/([^/]+)\/review$/);
   if (review) {
     const order_id=decodeURIComponent(review[1]);

@@ -98,6 +98,24 @@ export async function queueKitPreviews(db) {
 }
 
 export async function checkRules(db) {
+  const calculationOnly="settlement-calculation-only";
+  if (!await readControl(db,calculationOnly)) {
+    const affected=await one(db,`SELECT EXISTS(SELECT 1 FROM adjustment)
+      OR EXISTS(SELECT 1 FROM batch WHERE status='paid')
+      OR EXISTS(SELECT 1 FROM preview_month p,json_each(p.summary,'$.rows') r
+        WHERE json_array_length(p.summary,'$.projected')>0 OR json_array_length(r.value,'$.adjustments')>0) AS refunds`);
+    if (affected.refunds) {
+      await queuePredicate(db,`WHERE p.period NOT LIKE 'orders%' AND EXISTS(SELECT 1 FROM batch b
+        JOIN job_item i ON i.job_id=b.job_id AND i.staff_id=b.staff_id
+        WHERE b.status='paid' AND i.eligible=1 AND i.order_id=p.order_id)`);
+      await run(db,`UPDATE preview_month SET phase='work' WHERE phase='ready'
+        AND period!='unassigned' AND period NOT LIKE 'orders%'`);
+    } else {
+      await run(db,`UPDATE preview_month SET summary=json_set(summary,'$.calculation_only',json('true'))
+        WHERE summary IS NOT NULL AND period NOT LIKE 'orders%'`);
+    }
+    await saveControl(db,calculationOnly,true);
+  }
   if (!await readControl(db,STAFF_RULE_POLICY)) {
     await queuePredicate(db,`WHERE p.period NOT LIKE 'orders%' AND EXISTS(SELECT 1 FROM preview_item x
       WHERE x.period=p.period AND x.order_id=p.order_id AND (${legacyRefund}))`);

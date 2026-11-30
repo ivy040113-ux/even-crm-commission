@@ -316,7 +316,7 @@ export function applyStaffCommission(row,staffRule) {
     signing_fee:fee,signing_fee_due:safeFee,signing_fee_currency:rule?.signing_fee_currency,refund_items:refundItems};
 }
 
-export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[], afterSales=[]) {
+export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[], afterSales=[], refundCutoffs=new Map()) {
   if (isExcluded({order_type:order.order_type,financial_status_1:order.financial_status})) return [];
   const isFirst=order.order_id===firstId;
   const order_kind=isFirst?"first":"reorder";
@@ -385,7 +385,9 @@ export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[
     if (!items.length) errors.push(issue("no_commissionable","无计佣主品"));
     const exceptions=errors.filter(x=>kitReviewTypes.has(x.code)||!reviewTypes.has(x.code)||reviews.get(x.code)?.decision!=="approved");
     const sum=key=>items.reduce((total,x)=>total+x[key],0);
+    const cutoff=refundCutoffs.get(sid);
     const refund_bases=activeRefunds.flatMap(refund=>{
+      if (cutoff&&refund.created_at>cutoff) return [];
       const qty=positive.reduce((total,x)=>total+(x.line.sku===refund.sku?(x.line.qty||0):0),0);
       if (!(qty>0&&refund.qty>0)) return [];
       const base=items.reduce((total,item)=>total+(item.sku===refund.sku?item.net_usd*Math.min(qty,refund.qty)/qty:0),0);
@@ -420,12 +422,15 @@ export async function hydrate(crm,db,source,{customerNames=false,preview=false}=
   const ids=source.map(o=>reference(o._id));
   const customers=[...new Set(source.map(o=>reference(o.customer)).filter(Boolean))];
   const validCustomers=[...new Set(source.filter(o=>!isExcluded(o)).map(o=>reference(o.customer)).filter(Boolean))];
-  const [r,rawLines,firsts,reviewRows,refundsRaw,after,customersRaw] = await Promise.all([
+  const [r,rawLines,firsts,reviewRows,refundsRaw,after,customersRaw,paidSnapshots] = await Promise.all([
     rules(crm,db), crm.related("order_details","order",ids),
     preview?firstOrdersForPreview(crm,db,validCustomers):mapLimited(validCustomers,4,async id=>(await firstOrderInfo(crm,id)).first_id),
     all(db,`SELECT id,data FROM rule WHERE kind='review' AND json_extract(data,'$.order_id') IN (${ids.map(()=>"?").join(",")})`,...ids),
     crm.related("refund_details","order_no",ids),crm.related("after_sales_order","order",ids),
     customerNames?crm.related("customer","_id",customers,{lookup:false}):[],
+    preview?all(db,`SELECT i.order_id,i.staff_id,coalesce(json_extract(b.data,'$.locked_at'),
+      json_extract(b.data,'$.confirmed_at')) AS cutoff FROM batch b JOIN job_item i ON i.job_id=b.job_id AND i.staff_id=b.staff_id
+      WHERE b.status='paid' AND i.eligible=1 AND i.order_id IN(SELECT value FROM json_each(?))`,JSON.stringify(ids)):[],
   ]);
   const [discountRows,notes]=await Promise.all([
     crm.related("order_details_discount","_id",rawLines.flatMap(l=>references(l.lookup_8e2853ef075)),{lookup:false}),
@@ -442,7 +447,8 @@ export async function hydrate(crm,db,source,{customerNames=false,preview=false}=
     const relatedAfter=after.filter(x=>reference(x.order)===order.order_id);
     const refunds=refundsRaw.filter(x=>reference(x.order_no)===order.order_id).map(x=>refundRow(x,memo));
     const reviews=review.filter(x=>x.order_id===order.order_id);
-    const commissions=calculate(order,lines,customerFirst.get(order.customer_id),r,mapBy(reviews,"review_type"),refunds,relatedAfter);
+    const refundCutoffs=new Map(paidSnapshots.filter(item=>item.order_id===order.order_id).map(item=>[item.staff_id,item.cutoff]));
+    const commissions=calculate(order,lines,customerFirst.get(order.customer_id),r,mapBy(reviews,"review_type"),refunds,relatedAfter,refundCutoffs);
     const links=preview?{
       order_details:sourceLines.map(l=>reference(l._id)),
       order_details_discount:sourceLines.flatMap(l=>references(l.lookup_8e2853ef075)),
@@ -564,7 +570,7 @@ export async function getOrder(crm,db,id,{includeInvoices=true,includeKitReviewD
   const [invoices,linked]=await Promise.all([
     includeInvoices?orderInvoices(crm,id):{payment_invoices:[],commercial_invoices:[]},
     all(db,`SELECT b.*, j.data AS item FROM batch b JOIN job_item j ON j.job_id=b.job_id AND j.staff_id=b.staff_id
-      WHERE j.order_id=? AND j.eligible=1 AND ${visibleBatch} ORDER BY b.period DESC`,id),
+      WHERE j.order_id=? AND j.eligible=1 AND b.status<>'draft' AND ${visibleBatch} ORDER BY b.period DESC`,id),
   ]);
   const order=mixed?{...detail.order,total_fcy:null,total_usd:null,taxes_fcy:null,shipping_fcy:null,discount_fcy:null,discount_usd:null}:detail.order;
   return {order,lines,commissions,reviews:detail.reviews,refunds:mixed?detail.refunds.filter(x=>x.sku&&!hiddenSkus.has(x.sku)):detail.refunds,

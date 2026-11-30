@@ -75,16 +75,13 @@ function exceptionTags(codes) {
 function staffOptions(selected = "") {
   return (state.meta.staff || []).map(s => `<option value="${esc(s.staff_id)}" ${s.staff_id === selected ? "selected" : ""}>${esc(s.name || s.staff_id)}</option>`).join("");
 }
-function batchActions(b, detail = false) {
-  if (b.status==="preview") {
-    const attrs=`data-period="${esc(b.period)}" data-staff="${esc(b.staff_id)}" data-currency="${esc(b.currency)}"`;
-    return `<div class="row-actions"><button class="btn btn-mini" data-action="open-preview-orders" ${attrs}>订单明细</button><button class="btn btn-mini btn-primary" data-action="confirm-preview" data-version="${b.preview_version}" ${attrs} ${b.can_confirm?"":"disabled"}>确认批次</button></div>`;
-  }
-  const buttons = [`<button class="btn btn-mini" data-action="open-batch" data-id="${b.batch_id}">详情</button>`];
-  if (b.status === "confirmed") buttons.push(`<button class="btn btn-mini" data-action="batch-action" data-id="${b.batch_id}" data-batch-action="lock">锁定</button>`);
-  if (b.status === "locked") buttons.push(`<button class="btn btn-mini btn-primary" data-action="batch-action" data-id="${b.batch_id}" data-batch-action="pay">登记支付</button>`);
-  if (detail) return buttons.join("");
-  return `<div class="row-actions">${buttons.join("")}</div>`;
+function monthlyOrderAttrs(row) {
+  return `data-action="open-preview-orders" data-period="${esc(row.period)}" data-staff="${esc(row.staff_id)}" data-currency="${esc(row.currency)}"`;
+}
+function monthlyIssue(row) {
+  if (row.mixed) return "需核对结算币种";
+  if (row.missing_fx?.length) return "缺汇率 " + row.missing_fx.join("、");
+  return "";
 }
 function openDrawer(title, html) {
   $("#drawerTitle").textContent = title;
@@ -159,20 +156,16 @@ function setStatus(selector, message) {
   el.hidden = !message;
 }
 
-function renderBatchRows(batches, status = "本期暂无结算记录") {
-  if (!batches?.length) return emptyRow(7, status);
-  return batches.map(b => {
-    const note = b.differences
-      ? `<div class="tiny">当前预览 ${money(b.preview_amount,b.currency)}</div>`
-      : b.mixed ? '<div class="tiny">本月有多个结算币种，需复核规则</div>'
-      : b.missing_fx?.length ? `<div class="tiny">缺汇率 ${esc(b.missing_fx.join("、"))}</div>` : "";
+function renderSettlementRows(items, status) {
+  if (!items.length) return emptyRow(6, status);
+  return items.map(b => {
+    const note = monthlyIssue(b);
     return `<tr>
       <td><span class="strong">${esc(b.staff_name)}</span></td>
       <td class="num">${fmt(b.order_count,0)}</td>
       <td class="num">${money(b.original_amount,b.currency)}</td><td class="num">${money(b.adjustment_amount,b.currency)}</td>
-      <td class="num strong">${money(b.payable_amount,b.currency)}${b.pending_offset > 0 ? `<div class="tiny">结转 ${money(b.pending_offset,b.currency)}</div>` : ""}${note}</td>
-      <td><span class="pill ${esc(b.status)}">${esc(STATUS[b.status] || b.status)}</span></td>
-      <td>${batchActions(b)}</td></tr>`;
+      <td class="num strong">${money(b.payable_amount,b.currency)}${b.pending_offset > 0 ? `<div class="tiny">结转 ${money(b.pending_offset,b.currency)}</div>` : ""}${note?`<div class="tiny">${esc(note)}</div>`:""}</td>
+      <td><button class="btn btn-mini" ${monthlyOrderAttrs(b)}>订单明细</button></td></tr>`;
   }).join("");
 }
 
@@ -223,32 +216,45 @@ async function loadDashboard() {
     ["可结算订单",fmt(d.eligible.orders,0),""],
     ["可结算商品佣金",d.eligible.orders==null?"—":grouped(d.eligible.items),"accent"],
     ["待处理异常",fmt(d.open_exceptions,0),d.open_exceptions?"warn":""],
-    ["待冲减退款",pending,d.pending_refund.count?"warn":""],
+    ["结转退款",pending,d.pending_refund.count?"warn":""],
   ];
   $("#dashboardTiles").innerHTML=tiles.map(([l,v,c])=>`<div class="tile ${c}"><div class="label">${esc(l)}</div><div class="value ${String(v).length>16?"small":""}">${esc(v)}</div></div>`).join("");
   state.trend=d.trend;
   renderTrend();
   const rows=d.batches.map(b=>{
-    const attrs=b.status==="preview"
-      ? `data-action="open-preview-orders" data-period="${esc(period)}" data-staff="${esc(b.staff_id)}" data-currency="${esc(b.currency)}"`
-      : `data-action="open-batch" data-id="${b.batch_id}"`;
-    const status=b.mixed?"核对结算币种":b.missing_fx?.length?"待补汇率":b.status==="preview"?"待确认":STATUS[b.status];
-    return `<tr><td><button class="btn btn-mini" ${attrs}>${esc(b.staff_name)}</button></td>
-      <td class="num">${fmt(b.order_count,0)}</td><td class="num strong">${money(b.payable_amount,b.currency)}</td>
-      <td><span class="pill ${esc(b.status)}">${esc(status)}</span></td></tr>`;
+    const issue=monthlyIssue(b);
+    return `<tr><td><button class="btn btn-mini" ${monthlyOrderAttrs(b)}>${esc(b.staff_name)}</button></td>
+      <td class="num">${fmt(b.order_count,0)}</td><td class="num strong">${money(b.payable_amount,b.currency)}${issue?`<div class="tiny">${esc(issue)}</div>`:""}</td></tr>`;
   }).join("");
-  $("#dashboardStaff").innerHTML=`<thead><tr><th>销售</th><th class="num">可结算订单数</th><th class="num">本月应付</th><th>结算状态</th></tr></thead>
-    <tbody>${rows||emptyRow(4,d.preview.phase==="ready"?"本月暂无销售结算":"正在更新…")}</tbody>`;
+  $("#dashboardStaff").innerHTML=`<thead><tr><th>销售</th><th class="num">可结算订单数</th><th class="num">应付佣金</th></tr></thead>
+    <tbody>${rows||emptyRow(3,d.preview.phase==="ready"?"本月暂无应付佣金":"正在更新…")}</tbody>`;
 }
 
 async function loadSettlements() {
   const period=state.period;
-  const status=$("#settlementStatus").value, staff_id=$("#settlementStaff").value;
-  const d=await api(`/api/finance/settlements?${qs({period,status,staff_id})}`);
-  if (state.period!==period || $("#settlementStatus").value!==status || $("#settlementStaff").value!==staff_id) return;
+  const staff_id=$("#settlementStaff").value;
+  $("#exportMonthly").disabled=true;
+  const d=await api(`/api/finance/settlements?${qs({period,staff_id})}`);
+  if (state.period!==period || $("#settlementStaff").value!==staff_id) return;
   $("#settlementCount").textContent=`共 ${d.total} 条`;
   setStatus("#settlementFreshness", freshness(d.preview,d.source_error));
-  $("#settlementsTable").innerHTML=`<thead><tr><th>销售</th><th class="num">订单数</th><th class="num">原始应付</th><th class="num">调整</th><th class="num">本期应付</th><th>状态</th><th>操作</th></tr></thead><tbody>${renderBatchRows(d.items,d.preview.refreshed_at?"暂无匹配记录":"暂无结算结果")}</tbody>`;
+  $("#exportMonthly").disabled=d.preview.phase!=="ready"||!d.total;
+  $("#settlementsTable").innerHTML=`<thead><tr><th>销售</th><th class="num">订单数</th><th class="num">计算佣金</th><th class="num">退款调整</th><th class="num">应付佣金</th><th>明细</th></tr></thead><tbody>${renderSettlementRows(d.items,d.preview.refreshed_at?"暂无匹配记录":"正在计算…")}</tbody>`;
+}
+
+async function exportMonthly() {
+  const period=state.period;
+  const response=await fetch(`/api/finance/settlements/export?${qs({period})}`);
+  if (!response.ok) {
+    const result=await response.json().catch(()=>null);
+    throw new Error(result?.error||"导出暂时失败，请稍后重试");
+  }
+  const url=URL.createObjectURL(await response.blob());
+  const link=document.createElement("a");
+  link.href=url;
+  link.download=`CRM佣金结算_${period}.xlsx`;
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -296,18 +302,6 @@ function requestPreview(sync = false) {
   })();
 }
 
-async function confirmLive(button) {
-  button.disabled=true;
-  try {
-    const result=await api("/api/finance/preview/confirm",{method:"POST",body:{
-      period:button.dataset.period,staff_id:button.dataset.staff,version:Number(button.dataset.version),
-    }});
-    toast("批次已确认");
-    await loadSettlements();
-    await openBatch(result.batch_id);
-  } finally {button.disabled=false;requestPreview();}
-}
-
 async function openLiveOrders(button) {
   const period=button.dataset.period,staff_id=button.dataset.staff,currency=button.dataset.currency;
   const d=await api(`/api/finance/preview/orders?${qs({period,staff_id,currency,page:button.dataset.page})}`);
@@ -315,30 +309,19 @@ async function openLiveOrders(button) {
   const rows=d.items.map(x=>`<tr><td><button class="btn btn-mini" data-action="open-order" data-id="${esc(x.order_id)}">${esc(x.order_name||x.order_id)}</button></td><td>${dateText(x.paid_at)}</td><td class="num">${money(x.commission,x.currency)}</td><td class="num">${money(x.settlement_amount,currency)}</td></tr>`).join("");
   const pager=`<div class="pager"><button class="btn btn-mini" data-action="open-preview-orders" ${attrs} data-page="${d.page-1}" ${d.page<=1?"disabled":""}>上一页</button><span>第 ${d.page} 页 · 共 ${d.total} 笔</span><button class="btn btn-mini" data-action="open-preview-orders" ${attrs} data-page="${d.page+1}" ${d.page*d.size>=d.total?"disabled":""}>下一页</button></div>`;
   const status=freshness(d.preview);
-  const amounts=[["商品佣金",d.summary.product_amount],["签约费",d.summary.signing_amount],["退款冲减",d.summary.adjustment_amount]]
+  const amounts=[["商品佣金",d.summary.product_amount],["签约费",d.summary.signing_amount],["退款调整",d.summary.adjustment_amount],["应付佣金",d.summary.payable_amount]]
     .map(([label,amount])=>`<div class="info-item"><label>${label}</label><div>${money(amount,currency)}</div></div>`).join("");
+  const adjustments=(d.summary.adjustments||[]).map(a=>`<tr><td><button class="btn btn-mini" data-action="open-order"
+    data-id="${esc(a.order_id)}">${esc(a.order_name)}</button></td><td>${esc(a.reason)}</td><td class="num">${money(-a.applied,currency)}</td></tr>`).join("");
   openDrawer(`${d.summary.staff_name} · ${period}`,`<div class="drawer-section info-grid">${amounts}</div>
-    ${status ? `<p class="card-sub">${esc(status)}</p>` : ""}<div class="table-wrap"><table><thead><tr><th>订单</th><th>回款日期</th><th class="num">商品佣金</th><th class="num">结算金额</th></tr></thead><tbody>${rows||emptyRow(4)}</tbody></table></div>${pager}`);
-}
-async function batchAction(id, action) {
-  const body = {action};
-  if (action === "pay") {
-    const ref = prompt("请输入支付编号（必填）", "");
-    if (ref === null) return;
-    if (!ref.trim()) { toast("支付编号不能为空", true); return; }
-    body.payment_ref = ref.trim();
-  }
-  await api(`/api/finance/settlements/${id}/action`, {method:"POST",body});
-  toast(`批次已${action === "confirm" ? "确认" : action === "lock" ? "锁定" : "登记支付"}`);
-  if (!$("#detailDrawer").classList.contains("hidden")) await openBatch(id);
-  if (state.tab === "settlements") await loadSettlements(); else await loadDashboard();
+    ${status ? `<p class="card-sub">${esc(status)}</p>` : ""}<div class="table-wrap"><table><thead><tr><th>订单</th><th>回款日期</th><th class="num">商品佣金</th><th class="num">结算金额</th></tr></thead><tbody>${rows||emptyRow(4)}</tbody></table></div>${pager}
+    ${adjustments?`<div class="drawer-section"><h3>退款调整</h3><div class="table-wrap"><table><thead><tr><th>订单</th><th>原因</th><th class="num">调整金额</th></tr></thead><tbody>${adjustments}</tbody></table></div></div>`:""}`);
 }
 async function openBatch(id) {
   const d = await api(`/api/finance/settlements/${id}`);
   const b = d.batch, fx = parseJSON(b.fx_snapshot,{});
   const html = `<div class="drawer-section"><div class="info-grid">
     ${[["销售",esc(b.staff_name)],["期间",esc(b.period)],["状态",STATUS[b.status]],["原始应付",money(b.original_amount,b.currency)],["调整",money(b.adjustment_amount,b.currency)],["本期应付",money(b.payable_amount,b.currency)],["结转下月",money(b.pending_offset,b.currency)],["支付时间",dateTime(b.paid_at)],["支付编号",esc(b.payment_ref||"—")]].map(([l,v])=>`<div class="info-item"><label>${l}</label><div>${v}</div></div>`).join("")}</div></div>
-    <div class="drawer-section"><div class="row-actions">${batchActions(b,true)}</div></div>
     <div class="drawer-section"><h3>汇率快照</h3><div class="table-wrap"><table><thead><tr><th>币种对</th><th class="num">汇率</th><th>汇率日期</th><th>来源</th></tr></thead><tbody>${Object.entries(fx).map(([pair,v])=>`<tr><td>${esc(pair)}</td><td class="num">${fmt(v.rate,6)}</td><td>${esc(v.rate_date||"同币种")}</td><td>${esc(v.source_name)}</td></tr>`).join("")||emptyRow(4)}</tbody></table></div></div>
     <div class="drawer-section"><h3>订单与调整明细</h3><div class="table-wrap"><table><thead><tr><th>订单/调整</th><th>类型</th><th class="num">计佣净额(订单原币)</th><th class="num">商品佣金(订单原币)</th><th class="num">签约费</th><th class="num">结算金额</th><th>回款月</th></tr></thead><tbody>${d.lines.map(l=>{
       const detail=parseJSON(l.detail,{}); const isOrder=l.line_kind==="original";
@@ -412,7 +395,7 @@ async function openOrder(id) {
       return `<div class="formula"><strong>${esc(c.staff_name)} · ${esc(KIND[c.order_kind]||c.order_kind)} ${esc(c.kit_type||"")}</strong><br>
         <code>折后计佣净额 ${money(c.net_base_usd,c.currency)} × ${c.rate==null?"—":(c.rate*100).toFixed(2)+"%"} = ${money(pre,c.currency)}</code><br>
         ${c.commission_rule?`<span class="tiny">适用费率 · ${c.commission_rule.effective_at?dateTime(c.commission_rule.effective_at):"首版"}</span><br>`:""}
-        锁定前已扣退款 ${money(c.refund_before_usd,c.currency)} · 当前应计 ${money(c.commission_usd,c.currency)}${c.signing_fee?` · 签约费 ${money(c.signing_fee,c.signing_fee_currency)}`:""}<br>
+        退款冲减 ${money(c.refund_before_usd,c.currency)} · 当前应计 ${money(c.commission_usd,c.currency)}${c.signing_fee?` · 签约费 ${money(c.signing_fee,c.signing_fee_currency)}`:""}<br>
         ${c.eligible?`<span class="tag ok">${esc(c.paid_month)} 可结算</span>`:`<span class="tag warn">暂不可结算</span>`} ${exceptionTags(c.exceptions)}</div>
         ${reviewBoxes(o.order_id,c.exceptions)}`;}).join("")||'<div class="empty">尚未重算应计佣金</div>'}</div>
     ${kitCheck?.differences?.length? `<div class="drawer-section"><h3>套装数量差异 · ${esc(kitCheck.option)}</h3><div class="table-wrap"><table><thead><tr><th>SKU</th><th class="num">PRD 数量</th><th class="num">订单数量</th></tr></thead><tbody>${kitCheck.differences.map(row=>`<tr><td>${esc(row.sku)}</td><td class="num">${fmt(row.expected,0)}</td><td class="num">${fmt(row.actual,0)}</td></tr>`).join("")}</tbody></table></div></div>`:""}
@@ -423,7 +406,7 @@ async function openOrder(id) {
       <tbody>${d.refunds.map(r=>`<tr><td>${esc(r.cn_no||"—")}</td><td>${esc(r.sku||r.description||"—")}</td><td class="num">${fmt(r.qty)}</td><td class="num">${r.refund_amount==null?"—":money(r.refund_amount,o.currency)}</td><td>${dateText(r.created_at)}</td></tr>`).join("")}</tbody>
     </table></div></div>` : ""}
     ${d.reviews.length?`<div class="drawer-section"><h3>复核留痕</h3><div class="table-wrap"><table><thead><tr><th>异常</th><th>结论</th><th>备注</th><th>操作人 / 时间</th></tr></thead><tbody>${d.reviews.map(r=>`<tr><td>${esc(EXCEPTIONS[r.review_type]||r.review_type)}</td><td>${r.decision==="approved"?"已批准":"不通过"}</td><td class="wrap">${esc(r.note||"—")}</td><td>${esc(r.reviewed_by)}<div class="tiny">${dateTime(r.reviewed_at)}</div></td></tr>`).join("")}</tbody></table></div></div>`:""}
-    <div class="drawer-section"><h3>所在结算批次</h3><div class="table-wrap"><table><thead><tr><th>期间</th><th>销售</th><th>类型</th><th class="num">金额</th><th>状态</th><th></th></tr></thead><tbody>${d.batches.map(b=>`<tr><td>${esc(b.period)}</td><td>${esc(b.staff_name)}</td><td>${esc(b.line_kind)}</td><td class="num">${money(b.amount,b.currency)}</td><td><span class="pill ${b.status}">${STATUS[b.status]}</span></td><td><button class="btn btn-mini" data-action="open-batch" data-id="${b.batch_id}">查看批次</button></td></tr>`).join("")||emptyRow(6,"尚未进入结算批次")}</tbody></table></div></div>
+    ${d.batches.length?`<div class="drawer-section"><h3>历史结算记录</h3><div class="table-wrap"><table><thead><tr><th>期间</th><th>销售</th><th class="num">金额</th><th></th></tr></thead><tbody>${d.batches.map(b=>`<tr><td>${esc(b.period)}</td><td>${esc(b.staff_name)}</td><td class="num">${money(b.amount,b.currency)}</td><td><button class="btn btn-mini" data-action="open-batch" data-id="${b.batch_id}">查看记录</button></td></tr>`).join("")}</tbody></table></div></div>`:""}
     ${refundReview ? `<details class="drawer-section"><summary>人工冲减</summary>
       <div class="review-box"><div class="review-actions">
         <label>冲减金额<input id="manualAdjustmentAmount" class="input" type="number" min="0.01" step="0.01" /></label>
@@ -481,17 +464,6 @@ async function manualAdjustment(id) {
   await openOrder(id);
 }
 
-async function openAdjustments() {
-  const d = await api("/api/finance/refunds");
-  const rows=d.items.map(a=>`<tr>
-    <td>${a.order_id?`<button class="btn btn-mini" data-action="open-order" data-id="${esc(a.order_id)}">${esc(a.order_name||a.order_id)}</button>`:"—"}</td>
-    <td>${esc(a.staff_name||"—")}</td><td>${esc(a.event_month)}</td>
-    <td class="num">${money(a.amount,a.currency)}</td><td class="num strong">${money(a.remaining_amount,a.currency)}</td>
-  </tr>`).join("");
-  openDrawer("退款冲减",`<div class="table-wrap"><table>
-    <thead><tr><th>原订单</th><th>销售</th><th>影响月</th><th class="num">冲减金额</th><th class="num">剩余待冲</th></tr></thead>
-    <tbody>${rows||emptyRow(5)}</tbody></table></div>`);
-}
 function groupTags(issues) {
   return [...new Set((issues||[]).map(x=>x.group))].map(group=>
     `<span class="tag warn">${esc(EXCEPTION_GROUPS[group]||group)}</span>`).join(" ");
@@ -623,11 +595,8 @@ document.addEventListener("click", event => {
   if (action === "close-drawer") return closeDrawer();
   guard(async()=>{
     if (action === "open-preview-orders") return openLiveOrders(el);
-    if (action === "confirm-preview") return confirmLive(el);
-    if (action === "open-adjustments") return openAdjustments();
-    if (action === "export-period") { window.location.href = `/api/finance/settlements/export?${qs({period:state.period})}`; return; }
+    if (action === "export-period") return exportMonthly();
     if (action === "open-batch") return openBatch(el.dataset.id);
-    if (action === "batch-action") return batchAction(el.dataset.id,el.dataset.batchAction);
     if (action === "load-orders") return applyOrderFilters();
     if (action === "orders-prev") { if(state.orderPage>1)state.orderPage--; return loadOrders(); }
     if (action === "orders-next") { if(state.orderPage<state.orderPages)state.orderPage++; return loadOrders(); }
@@ -674,9 +643,7 @@ $("#exceptionSearch").addEventListener("keydown",e=>{if(e.key==="Enter"){state.e
   state.period = new Date(Date.now()+8*3600000).toISOString().slice(0,7);
   $("#globalPeriod").value = state.period;
   void guard(loadMeta);
-  ["#settlementStatus", "#settlementStaff"].forEach(id => {
-    $(id).addEventListener("change",()=>guard(loadSettlements));
-  });
+  $("#settlementStaff").addEventListener("change",()=>guard(loadSettlements));
   $("#trendCurrency").addEventListener("change",event=>{state.trendCurrency=event.target.value;renderTrend();});
   $("#exceptionType").addEventListener("change",()=>guard(async()=>{state.exceptionPage=1;await loadExceptions();requestPreview();}));
   document.addEventListener("visibilitychange",()=>{if (!document.hidden) requestPreview();});

@@ -1,7 +1,7 @@
 import { strToU8, zipSync } from "fflate";
 import { AppError, chinaDate, monthCheck } from "./crm.js";
-import { readJson } from "./finance.js";
-import { batchList, batchDetail } from "./settlements.js";
+import { all, applicableStaff, one, readJson, staffRevisionSQL } from "./finance.js";
+import { settlementPreview } from "./preview.js";
 
 const xml = value=>String(value??"").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,"")
   .replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&apos;"}[c]));
@@ -48,26 +48,37 @@ export function workbook(tabs) {
 
 export async function exportPeriod(db,specified) {
   const period=monthCheck(specified);
-  const {items:batches}=await batchList(db,new URLSearchParams({period}));
-  if (!batches.length) throw new AppError("该期间没有已生成的结算批次");
-  const sums=[["销售","结算币种","订单数","原始应付","本期调整","本期应付","结转下月","状态","支付编号"]];
+  const {items:monthly,preview}=await settlementPreview(db,new URLSearchParams({period}));
+  const updating="月度佣金正在更新，请稍后导出";
+  if (preview.phase!=="ready") throw new AppError(updating,409);
+  if (!monthly.length) throw new AppError("该月没有应付佣金记录",404);
+  const records=await all(db,`SELECT i.data FROM preview_item i WHERE i.period=? AND i.eligible=1
+    AND ${applicableStaff("i.staff_id")} ORDER BY i.staff_id,i.order_id`,period);
+  if (!await one(db,`SELECT version FROM preview_month WHERE period=? AND version=? AND phase='ready'
+      AND staff_rev=(${staffRevisionSQL})`,period,preview.version)) throw new AppError(updating,409);
+  const sums=[["销售","结算币种","订单数","计算佣金","退款调整","应付佣金","结转下月"]];
   const lines=[["订单号","销售","行类型","订单类型","下单日","全额回款月","订单原币","计佣净额","费率","商品佣金","签约费","签约币种","退款冲减","结算金额","结算币种"]];
   const products=[["订单号","销售","订单行ID","SKU","商品类别","数量","首包角色","折前金额","折扣","计佣净额","折扣来源","订单原币"]];
   const exchange=[["结算月","销售","源币种","目标币种","汇率","100外币折人民币(源)","100外币折人民币(目标)","汇率日期","来源"]];
-  for (const b of batches) {
-    sums.push([b.staff_name,b.currency,b.order_count,b.original_amount,b.adjustment_amount,b.payable_amount,b.pending_offset,b.status,b.payment_ref]);
-    const detail=await batchDetail(db,b.batch_id);
-    for (const line of detail.lines) {
-      const d=readJson(line.detail);
-      lines.push([line.order_name,b.staff_name,line.line_kind,d.order_kind,line.order_date?chinaDate(line.order_date):"",line.paid_month,
-        d.source_currency,line.net_base_usd,line.rate,line.commission_usd,line.signing_fee,d.signing_fee_currency,d.refund_before_usd,line.amount,line.currency]);
-      for (const item of d.line_details||[]) products.push([line.order_name,b.staff_name,item.line_id,item.sku,item.category,item.qty,item.kit_role,
-        item.gross_usd,item.discount_usd,item.net_usd,item.discount_source,d.source_currency]);
+  const quotes=new Map();
+  for (const record of records) {
+    const line=readJson(record.data), d=readJson(line.detail);
+    lines.push([line.order_name,line.staff_name,"订单",line.order_kind,line.order_date?chinaDate(line.order_date):"",line.paid_month,
+      line.currency,line.net_base_usd,line.rate,line.commission_usd,line.signing_fee_due,line.signing_fee_currency,line.refund_before_usd,
+      line.settlement_amount,line.settlement_currency]);
+    for (const item of d.line_details||[]) products.push([line.order_name,line.staff_name,item.line_id,item.sku,item.category,item.qty,item.kit_role,
+      item.gross_usd,item.discount_usd,item.net_usd,item.discount_source,line.currency]);
+    for (const q of line.exchange_snapshot||[]) {
+      quotes.set(JSON.stringify([line.staff_id,q.source,q.target]),[period,line.staff_name,q.source,q.target,q.rate,
+        q.source_cny_per_100,q.target_cny_per_100,q.rate_date,q.source_name]);
     }
-    for (const q of Object.values(readJson(b.fx_snapshot))) exchange.push([period,b.staff_name,q.source,q.target,q.rate,
-      q.source_cny_per_100,q.target_cny_per_100,q.rate_date,q.source_name]);
   }
-  exchange.push([],["订单原币计佣，按订单头全额回款日期归属所选月。"],["已确认批次保留计算与汇率快照。"]);
+  for (const row of monthly) {
+    sums.push([row.staff_name,row.currency,row.order_count,row.original_amount,row.adjustment_amount,row.payable_amount,row.pending_offset]);
+    for (const a of row.adjustments||[]) lines.push([a.order_name,row.staff_name,"冲减","",null,period,
+      null,null,null,null,null,null,null,-a.applied,row.currency]);
+  }
+  exchange.push(...quotes.values());
   return new Response(workbook([["销售汇总",sums],["订单明细",lines],["商品明细",products],["汇率与口径",exchange]]),{headers:{
     "Content-Type":type+".sheet",
     "Content-Disposition":"attachment; filename*=UTF-8''"+encodeURIComponent("CRM佣金结算_"+period+".xlsx"),

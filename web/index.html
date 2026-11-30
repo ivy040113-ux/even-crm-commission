@@ -45,11 +45,9 @@
     <section class="tab-panel" data-panel="settlements">
       <div class="card">
         <div class="toolbar">
-          <select id="settlementStatus" class="input" aria-label="结算状态"><option value="">全部状态</option><option value="preview">实时预览</option><option value="draft">旧草稿</option><option value="confirmed">已确认</option><option value="locked">已锁定</option><option value="paid">已支付</option></select>
           <select id="settlementStaff" class="input" aria-label="销售"><option value="">全部销售</option></select>
           <span id="settlementCount" class="muted toolbar-note"></span>
-          <button class="btn" data-action="open-adjustments">退款冲减</button>
-          <button class="btn" data-action="export-period">导出 Excel</button>
+          <button id="exportMonthly" class="btn" data-action="export-period" disabled>导出 Excel</button>
         </div>
         <p id="settlementFreshness" class="card-sub" aria-live="polite" hidden></p>
         <div class="table-wrap"><table id="settlementsTable"></table></div>
