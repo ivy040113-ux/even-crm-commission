@@ -418,11 +418,7 @@ async function openOrder(id) {
   openDrawer(o.name || o.order_id,html);
 }
 async function loadInvoices(details) {
-  if (!details.open) {
-    if (details.dataset.state==="retry") details.dataset.state="";
-    return;
-  }
-  if (details.dataset.state) return;
+  if (!details.open||["loading","loaded"].includes(details.dataset.state)) return;
   details.dataset.state="loading";
   const output=details.querySelector(".invoice-results");
   output.textContent="正在读取发票…";

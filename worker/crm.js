@@ -96,7 +96,7 @@ async function fetchJson(url, headers, body) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
   try {
-    const resp = await fetch(url, {method:body===undefined?"GET":"POST",headers:{"Content-Type":"application/json",...headers},
+    const resp = await fetch(url, {method:"POST",headers:{"Content-Type":"application/json",...headers},
       body:JSON.stringify(body),signal:controller.signal,redirect:"manual"});
     if (resp.status>=300 && resp.status<400) throw new AppError("飞书 CRM 返回了意外的跳转响应",502);
     if (!resp.ok) throw new AppError(`飞书 CRM 请求失败 (HTTP ${resp.status})`,502);
@@ -143,11 +143,6 @@ async function token(env) {
 export function makeCRM(env, {fresh = false} = {}) {
   const namespace = env.CRM_NAMESPACE || "package_c528e4__c";
   return {
-    async meta(object) {
-      const result=await fetchJson(`${base}/api/data/v1/namespaces/${namespace}/meta/objects/${object}`,
-        {Authorization:await token(env)});
-      return result.data?.fields||[];
-    },
     async query(object, options = {}) {
       const { select=fields[object], conditions=[], expression=conditions.map((_,i)=>i+1).join(" AND "), orderBy=[],
         offset=0, size=pageSize, count=false } = options;

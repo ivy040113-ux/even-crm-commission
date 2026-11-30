@@ -537,20 +537,16 @@ function creditNote(r) {
 }
 
 export async function orderInvoices(crm,id) {
-  const paymentInvoices=async()=>{
-    try {
-      return (await crm.query("payment_invoice",{conditions:[condition("payment_invoice","order",{_id:id},"contains")]})).items;
-    } catch (error) {
-      if (!(error instanceof AppError)||!error.message.includes("k_ec_000015")) throw error;
-      return crm.related("payment_invoice","order",[id]);
-    }
-  };
   const [payment,commercial]=await Promise.allSettled([
-    paymentInvoices(),
+    crm.all("payment_invoice",{conditions:[condition("payment_invoice","order",[{_id:id}],"hasAnyOf")]}),
     crm.related("commercial_invoice","order",[id]),
   ]);
+  const linkedPayments=payment.status==="fulfilled"?payment.value.filter(row=>references(row.order).includes(id)):[];
+  if (payment.status==="rejected") {
+    console.warn("CRM PI lookup failed",payment.reason instanceof AppError?payment.reason.message:payment.reason?.name);
+  }
   return {
-    payment_invoices:payment.status==="fulfilled"?payment.value.map(r=>paymentItem(r)):[],
+    payment_invoices:linkedPayments.map(row=>({...paymentItem(row),order_id:id})),
     commercial_invoices:commercial.status==="fulfilled"?commercial.value.map(r=>paymentItem(r,true)):[],
     unavailable:[...(payment.status==="rejected"?["PI"]:[]),...(commercial.status==="rejected"?["CI"]:[])],
   };

@@ -6,7 +6,6 @@ import { all, configuredPeople, fxRows, getOrder, getOrders, one, orderInvoices,
 import { batchDetail, listAdjustments, manualAdjustment } from "./settlements.js";
 import { advance, listExceptions, overviewPreview, previewDetails, settlementPreview } from "./preview.js";
 import { exportPeriod } from "./excel.js";
-import { invoiceProbe } from "./invoice-probe.js";
 
 const json = (body,status=200)=>Response.json(body,{status,headers:{"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}});
 const staticFiles={
@@ -103,10 +102,6 @@ export default {
     const url=new URL(request.url);
     const {pathname:path}=url;
     if (request.method==="GET"&&path==="/healthz") {
-      if (url.searchParams.get("check")==="pi-orders") {
-        try { return json(await invoiceProbe(makeCRM(env,{fresh:true}))); }
-        catch (error) { return json({error:error instanceof AppError?error.message:"无法读取 PI 测试样本"},502); }
-      }
       if (url.searchParams.get("check")!=="staff") return readiness(env);
       try {
         return json({ready:true,staff:await presetCoverage(makeCRM(env,{fresh:true}),env.DB)});

@@ -66,12 +66,19 @@ async function dummyFetch(url,options) {
   assert.ok(Object.hasOwn(example,object),object);
   let records=example[object].slice();
   if (body.filter) {
+    if (object==="payment_invoice"&&body.filter.conditions.some(c=>c.operator!=="hasAnyOf")) {
+      return Response.json({code:"k_ec_000015"});
+    }
     const checks=body.filter.conditions.map(c=> {
       const key=JSON.parse(c.left.settings).fieldPath[0].fieldApiName;
       const right=readValue(JSON.parse(c.right.settings).data);
       return row=>{
         let left=readValue(row[key]);
         if (c.operator==="equals") return left===right;
+        if (c.operator==="hasAnyOf") {
+          assert.ok(Array.isArray(right)&&right.every(value=>value&&typeof value._id==="string"));
+          return Array.isArray(left)&&left.some(value=>right.some(ref=>ref._id===readValue(value)));
+        }
         if (c.operator==="greaterThan") return left>right;
         if (c.operator==="lessThan") return left<right;
         if (c.operator==="contains") {
@@ -380,7 +387,7 @@ test("staff edits keep old orders on their original rules and record the change"
     }
     example.order_details.push({_id:"l-seed-shared",order:{_id:"case-01"},sales_consultant:{_id:"seed"},
       lineitem_sku:"S200P1XXAH",lineitem_quantity:1,lineitem_price_fcy:40});
-    example.payment_invoice.push({_id:"share-pi",pi_no:"PI-123",order:[{_id:"case-01"}],status:"option_b5a984e0a86"});
+    example.payment_invoice.push({_id:"share-pi",pi_no:"PI-123",order:[{_id:"case-15"},{_id:"case-01"}],status:"option_b5a984e0a86"});
     example.commercial_invoice.push({_id:"share-ci",ci_no:"CI-123",order:{_id:"case-01"}});
 
     const path="/api/finance/rules/staff";
@@ -408,8 +415,18 @@ test("staff edits keep old orders on their original rules and record the change"
     assert.equal(detail.order.total_fcy,null);
     assert.equal(detail.payment_invoices.length,0);
     const invoices=await call("/api/finance/orders/case-01/invoices");
-    assert.deepEqual(invoices.payment_invoices.map(r=>[r.pi_no,r.payment_status]),[["PI-123","paid"]]);
+    assert.deepEqual(invoices.payment_invoices.map(r=>[r.pi_no,r.payment_status,r.order_id]),[["PI-123","paid","case-01"]]);
     assert.equal(invoices.commercial_invoices[0].ci_no,"CI-123");
+    assert.deepEqual(invoices.unavailable,[]);
+    const noPI=await call("/api/finance/orders/case-02/invoices");
+    assert.deepEqual([noPI.payment_invoices,noPI.unavailable],[[],[]]);
+    globalThis.fetch=(url,opts)=>new URL(url).pathname.includes("/payment_invoice/")
+      ?Promise.resolve(Response.json({code:"k_ec_000015"})):dummyFetch(url,opts);
+    now+=46000;
+    const piError=await call("/api/finance/orders/case-01/invoices");
+    assert.deepEqual(piError.unavailable,["PI"]);
+    assert.equal(piError.commercial_invoices[0].ci_no,"CI-123");
+    globalThis.fetch=dummyFetch;
     assert.equal((await req("/api/finance/orders/case-14/invoices")).status,404);
     assert.equal((await call(orders+"&staff_id=seed")).total,0);
     const baseSummary=await call("/api/finance/overview?period=2026-11");
