@@ -430,7 +430,7 @@ async function loadInvoices(details) {
       ...d.commercial_invoices.map(x=>({...x,type:"CI",number:x.ci_no}))];
     const table=rows.length?`<div class="table-wrap"><table><thead><tr><th>类型</th><th>发票号</th><th>状态</th><th>记录日期</th></tr></thead>
       <tbody>${rows.map(r=>`<tr><td>${r.type}</td><td>${esc(r.number||"—")}</td><td>${esc(status[r.payment_status]||"待核对")}</td><td>${dateText(r.created_at)}</td></tr>`).join("")}</tbody></table></div>`:"";
-    const message=d.unavailable.length?`${d.unavailable.join("、")} 发票暂无法读取`:rows.length?"":"暂无关联发票";
+    const message=d.unavailable.length?`${d.unavailable.join("、")} 发票暂无法读取`:rows.length?"":"此订单在飞书 CRM 中暂无关联 PI 或 CI";
     output.innerHTML=table+(message?`<p class="muted">${esc(message)}</p>`:"");
     details.dataset.state=d.unavailable.length?"retry":"loaded";
   } catch {
