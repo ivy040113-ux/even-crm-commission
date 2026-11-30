@@ -1,15 +1,12 @@
 import seeds from "./rule-seeds.json";
 import { orderScope } from "./order-scope.js";
+import { KIT_POLICY, checkStarterKit, starterKitReviewApproved } from "./starter-kit.js";
 import { AppError, chinaDate, condition, dateMs, fields, mapLimited, monthCheck, monthFilter, number, reference, references, relativeMonth } from "./crm.js";
 
 const paidStatuses = new Set(["paid","refunded","partially_refunded"]);
 const invalidKinds = new Set(["test_order","after_sales_order"]);
-const reviewTypes = new Set(["kit_review","missing_paid_at","unknown_sku"]);
-const g2 = ["S200M1XNAH","S200M1XNAZ","S200M1XNBH","S200M1XNBL"];
-const clips = ["S200P1XXAH","S200P1XXAZ","S200P1XXBH","S200P1XXBL"];
-const ring = ["B210M1AXXX","B210M1DXXX"];
-const brochures = ["30510131","30510134"];
-const kitSkus = new Set([...g2,...clips,...ring,...brochures,"B210K1OXXX","30510088","30510054","99990006","99990003"]);
+const kitReviewTypes = new Set(["kit_review","kit_scope_review"]);
+const reviewTypes = new Set([...kitReviewTypes,"missing_paid_at","unknown_sku"]);
 const originalCodes = {option_b5a984e0a86:"paid",option_5c8aca05eca:"partial",option_f6930531932:"cancelled"};
 const ciCodes = {option_6e504448bc4:"paid",option_6bd33fb011b:"partial",option_22aeac6ec92:"cancelled"};
 export const readJson = value => typeof value === "string" ? JSON.parse(value) : value;
@@ -178,26 +175,13 @@ function classify(sku, r) {
   return r.exact.get(sku)||r.prefixes.find(item=>sku.startsWith(item.sku_key.replace(/^prefix:/,"")))||null;
 }
 
-function kitType(lines) {
-  const qty=new Map();
-  for (const line of lines) qty.set(line.sku,(qty.get(line.sku)||0)+(line.qty||0));
-  const q=k=>qty.get(k)||0;
-  const common = [...g2,...clips,...ring].every(k=>q(k)===1) && q("B210K1OXXX")===2
-    && q("30510088")===1 && q("30510054")===1 && brochures.reduce((n,k)=>n+q(k),0)===1;
-  if (common && ![...qty].some(([k,v])=>v&&!kitSkus.has(k))) {
-    if (q("99990006")===6 && q("99990003")===0) return "4+6";
-    if (q("99990006")===11 && q("99990003")===1) return "4+11+1";
-  }
-  return "特殊首包";
-}
-
 function orderRow(raw, dir) {
   const code=reference(raw.total_currency_fcy_1);
   const currency=dir.currencies.get(code)||(/^[A-Z]{3}$/.test(code)?code:"");
   return {
     order_id:reference(raw._id), name:raw.name, order_name:raw.name,
     customer_id:reference(raw.customer), email:raw.email, currency,
-    order_type:raw.order_type, financial_status:raw.financial_status_1,
+    order_type:raw.order_type, financial_status:raw.financial_status_1,customer_channel:raw.customer_type,
     source_updated_at:dateMs(raw._updatedAt), source_paid_at:dateMs(raw.paid_at),
     paid_at:dateMs(raw.paid_at), created_at:dateMs(raw.created_time), total_fcy:number(raw.total_fcy),
     total_usd:number(raw.total_usd), taxes_fcy:number(raw.taxes_fcy), shipping_fcy:number(raw.shipping_fcy),
@@ -262,14 +246,25 @@ export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[
   if (isExcluded({order_type:order.order_type,financial_status_1:order.financial_status})) return [];
   const isFirst=order.order_id===firstId;
   const order_kind=isFirst?"first":"reorder";
-  const kit_type=isFirst?kitType(lines):"";
+  const kit_check=isFirst?checkStarterKit(order.customer_channel,lines):null;
+  const kitReview=reviews.get(kit_check?.code);
+  const kitApproved=starterKitReviewApproved(kit_check,kitReview);
+  const kit_type=kit_check?.code
+    ?kitApproved&&kitReview.resolution==="special"?"特殊首包":""
+    :kit_check?.option||"";
   const payment=paidInfo(order,reviews);
   const issues=[];
   const issue=(code,message)=>({code,message});
   if (payment.payment_status==="review") issues.push(issue("missing_paid_at","已付订单缺最终回款日期"));
   if (!order.customer_id) issues.push(issue("missing_customer","订单缺客户，无法判断首包"));
   if (!order.currency) issues.push(issue("missing_currency","订单缺币种，无法确定计佣金额"));
-  if (kit_type==="特殊首包") issues.push(issue("kit_review","首次订单不符合 4+6 或 4+11+1 固定配置"));
+  if (!kitApproved&&kit_check?.code==="kit_review") {
+    issues.push(issue("kit_review",`Starter Kit 与 ${kit_check.option} 配置不符（${kit_check.differences.length} 项）`));
+  }
+  if (!kitApproved&&kit_check?.code==="kit_scope_review") {
+    const message=kit_check.reason==="missing_channel"?"缺少可识别的订单渠道":"OP 首单缺少套装标识商品";
+    issues.push(issue("kit_scope_review",message+"，待确认是否为 Starter Kit"));
+  }
   if (!refunds.length && afterSales.some(x=>x.refund_status==="refunded"&&number(x.refund))) {
     issues.push(issue("refund_unallocated","售后单已退款但缺 SKU 退款明细"));
   }
@@ -314,7 +309,7 @@ export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[
     const rule=r.configured.get(sid);
     if (!sid && items.some(x=>x.gross_usd)) errors.push(issue("missing_staff","计佣商品行缺销售顾问"));
     if (!items.length) errors.push(issue("no_commissionable","无计佣主品"));
-    const exceptions=errors.filter(x=>!reviewTypes.has(x.code)||reviews.get(x.code)?.decision!=="approved");
+    const exceptions=errors.filter(x=>kitReviewTypes.has(x.code)||!reviewTypes.has(x.code)||reviews.get(x.code)?.decision!=="approved");
     const sum=key=>items.reduce((total,x)=>total+x[key],0);
     const refund_bases=activeRefunds.flatMap(refund=>{
       const qty=positive.reduce((total,x)=>total+(x.line.sku===refund.sku?(x.line.qty||0):0),0);
@@ -323,7 +318,7 @@ export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[
       return base>0?[{key:refund.credit_note_id||refund.refund_id,at:refund.created_at,base}]:[];
     });
     const staff_name=rule?.staff_name||r.staff.find(x=>x.staff_id===sid)?.name||sid;
-    return applyStaffCommission({order_id:order.order_id,order_name:order.name,order_date:order.created_at,order_kind,kit_type,
+    return applyStaffCommission({order_id:order.order_id,order_name:order.name,order_date:order.created_at,order_kind,kit_type,kit_check,
       source_updated_at:order.source_updated_at,source_paid_at:order.source_paid_at,staff_id:sid,staff_name,currency:order.currency,
       exceptions,gross_base_usd:round(sum("gross_usd"),6),discount_usd:round(sum("discount_usd"),6),net_base_usd:round(sum("net_usd"),6),
       refund_bases,detail:JSON.stringify({line_details:items,payment_source:payment.payment_source}),...payment},rule);
@@ -479,15 +474,16 @@ export async function orderInvoices(crm,id) {
   };
 }
 
-export async function getOrder(crm,db,id,{includeInvoices=true}={}) {
+export async function getOrder(crm,db,id,{includeInvoices=true,includeKitReviewData=false}={}) {
   const {items}=await crm.query("order",{conditions:[condition("order","_id",id)],size:2});
   if (!items.length) throw new AppError("订单不存在",404);
   const [detail]=await hydrate(crm,db,items,{customerNames:true});
-  const commissions=detail.commissions.filter(c=>c.rule_id);
-  if (!commissions.length) throw new AppError("订单不存在",404);
-  const visible=new Set(commissions.map(c=>c.staff_id));
+  const configured=detail.commissions.filter(c=>c.rule_id);
+  if (!configured.length) throw new AppError("订单不存在",404);
+  const visible=new Set(configured.map(c=>c.staff_id));
   const lines=detail.lines.filter(l=>visible.has(l.consultant_id));
   const mixed=lines.length!==detail.lines.length;
+  const commissions=mixed&&!includeKitReviewData?configured.map(c=>({...c,kit_check:null})):configured;
   const hiddenSkus=new Set(detail.lines.filter(l=>!visible.has(l.consultant_id)).map(l=>l.sku));
   const [invoices,linked]=await Promise.all([
     includeInvoices?orderInvoices(crm,id):{payment_invoices:[],commercial_invoices:[]},
@@ -543,7 +539,7 @@ export function exchange(quotes,source,target,value) {
     target_cny_per_100:output.quote_cny,rate_date:output.rate_date,source_name:output.source_name}};
 }
 
-export async function saveRule(db,crm,actor,kind,data) {
+export async function saveRule(db,crm,actor,kind,data,kitCheck=null) {
   let id, value;
   if (kind==="staff") {
     const {staff_id,starter_rate,reorder_rate,signing_fee,signing_fee_currency,settlement_currency,note}=data;
@@ -594,9 +590,16 @@ export async function saveRule(db,crm,actor,kind,data) {
     if (data.code==="missing_paid_at"&&data.action==="resolve"&&!/^\d{4}-\d{2}-\d{2}$/.test(data.resolution||"")) {
       throw new AppError("请录入最终回款日期");
     }
+    const kitReview=kitReviewTypes.has(data.code);
+    if (kitReview) {
+      if (kitCheck?.code!==data.code) throw new AppError("首包情况已更新，请重新打开订单核对",409);
+      const allowed=data.resolution==="special"||(data.code==="kit_scope_review"&&data.resolution==="non_kit");
+      if (data.action==="resolve"&&!allowed) throw new AppError("请选择有效的首包复核结论");
+    }
     id=data.order_id+":"+data.code;
     value={order_id:data.order_id,review_type:data.code,decision:data.action==="resolve"?"approved":"rejected",
       resolution:data.resolution,note:data.note,reviewed_by:actor,reviewed_at:Date.now()};
+    if (kitReview) Object.assign(value,{kit_policy:KIT_POLICY,kit_check:JSON.stringify(kitCheck)});
   } else throw new AppError("规则类型无效");
   await db.batch([statement(db,`INSERT INTO rule(kind,id,data) VALUES(?,?,?)
      ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data`,kind,id,JSON.stringify(value)),

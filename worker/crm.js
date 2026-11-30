@@ -4,7 +4,7 @@ const memo = new Map();
 let auth;
 
 export const fields = {
-  order: ["_id","_updatedAt","name","customer","financial_status_1","paid_at","order_type","total_fcy","total_usd","shipping_fcy","taxes_fcy","discount_amount_fcy","discount_amount_usd","created_time","email","total_currency_fcy_1"],
+  order: ["_id","_updatedAt","name","customer","customer_type","financial_status_1","paid_at","order_type","total_fcy","total_usd","shipping_fcy","taxes_fcy","discount_amount_fcy","discount_amount_usd","created_time","email","total_currency_fcy_1"],
   order_details: ["_id","order","lineitem_sku","lineitem_title","lineitem_quantity","lineitem_price_fcy","lineitem_price_usd","lookup_8e2853ef075","sales_consultant"],
   order_details_discount: ["_id","shop_money_amount","presentment_money_amount"],
   sales_staff: ["_id","sales_agent","status"],
@@ -96,7 +96,7 @@ async function fetchJson(url, headers, body) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
   try {
-    const resp = await fetch(url, {method:body===undefined?"GET":"POST",headers:{"Content-Type":"application/json",...headers},
+    const resp = await fetch(url, {method:"POST",headers:{"Content-Type":"application/json",...headers},
       body:JSON.stringify(body),signal:controller.signal,redirect:"manual"});
     if (resp.status>=300 && resp.status<400) throw new AppError("飞书 CRM 返回了意外的跳转响应",502);
     if (!resp.ok) throw new AppError(`飞书 CRM 请求失败 (HTTP ${resp.status})`,502);
@@ -143,12 +143,6 @@ async function token(env) {
 export function makeCRM(env, {fresh = false} = {}) {
   const namespace = env.CRM_NAMESPACE || "package_c528e4__c";
   return {
-    async meta(object) {
-      const result=await fetchJson(`${base}/api/data/v1/namespaces/${namespace}/meta/objects/${object}`,
-        {Authorization:await token(env)});
-      if (String(result.code)!=="0"||!Array.isArray(result.data?.fields)) throw new AppError(`无法读取 CRM ${object} 字段`,502);
-      return result.data.fields;
-    },
     async query(object, options = {}) {
       const { select=fields[object], conditions=[], expression=conditions.map((_,i)=>i+1).join(" AND "), orderBy=[],
         offset=0, size=pageSize, count=false } = options;

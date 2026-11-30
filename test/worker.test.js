@@ -448,3 +448,101 @@ test("the verified CRM alias activates Eraz A on an already initialized site",as
     globalThis.fetch=savedFetch;
   }
 });
+
+test("starter kit checks apply to OP first orders and hold only unresolved kit differences",async()=>{
+  const previousFetch=globalThis.fetch, previousNow=Date.now, baseline=structuredClone(example);
+  let now=ms(11,30);
+  Date.now=()=>now;
+  globalThis.fetch=dummyFetch;
+  const DB=sqlite(),env={DB,CRM_CLIENT_ID:"only-test-id",CRM_CLIENT_SECRET:"only-test-secret",CRM_NAMESPACE:"kit_policy_test"};
+  const call=async(path,body,status=200)=>{
+    const response=await worker.fetch(new Request("https://unit.invalid"+path,{
+      method:body?"POST":"GET",body:body?JSON.stringify(body):undefined,headers:{"oai-authenticated-user-id":"owner"},
+    }),env);
+    const data=await response.json();
+    assert.equal(response.status,status,JSON.stringify(data));
+    return data;
+  };
+  const orderRoute=id=>"/api/finance/orders/"+id;
+  const order=id=>call(orderRoute(id)+"?invoices=0").then(value=>value.commissions[0]);
+  const op="option_5d714f6578e", ce="option_d714f6578e5";
+  const fixed=Object.fromEntries(["S200M1XNAH","S200M1XNAZ","S200M1XNBH","S200M1XNBL","S200P1XXAH","S200P1XXAZ",
+    "S200P1XXBH","S200P1XXBL","B210M1AXXX","B210M1DXXX","30510088","30510054"].map(sku=>[sku,1]));
+  const small={...fixed,B210K1OXXX:2,"30510131":1,"99990006":6};
+  function add(id,channel,skus,customer=id,day=1) {
+    example.order.push(head(id,10,11,"paid",{customer:{_id:customer},customer_type:channel,created_time:ms(10,day),
+      discount_amount_fcy:0}));
+    example.order_details.push(...Object.entries(skus).map(([sku,qty])=>({_id:id+"-"+sku,
+      order:{_id:id},lineitem_sku:sku,sales_consultant:{_id:"s"},lineitem_quantity:String(qty),
+      lineitem_price_fcy:20,lineitem_price_usd:20})));
+  }
+  try {
+    add("standard-plus-addon",op,{...small,"30510091":1});
+    add("standard-large",op,{...small,"30510131":0,"30510134":1,"99990006":11,"99990003":1});
+    add("ce-first",ce,{S200M1XNAH:2});
+    add("op-differences",op,{...small,B210M1AXXX:0,B210M19XXX:1,"99990006":2});
+    add("op-repeat",op,{S200M1XNAH:1},"op-differences",2);
+    add("op-no-kit-markers",op,{S200M1XNAH:1});
+    add("unknown-channel",undefined,small);
+    add("duplicate-kit-sku",op,{...small,S200M1XNAH:2});
+    await call("/api/finance/rules/staff",{staff_id:"s",starter_rate:.08,reorder_rate:.10,signing_fee:0,
+      signing_fee_currency:"EUR",settlement_currency:"EUR"});
+    for (const [id,type] of [["standard-plus-addon","4+6"],["standard-large","4+11+1"],["ce-first",""],["op-repeat",""]]) {
+      const row=await order(id);
+      assert.equal(row.kit_type,type,id);
+      assert.equal(row.eligible,1,id);
+    }
+    const wrong=await order("op-differences");
+    assert.equal(wrong.eligible,0);
+    assert.deepEqual(wrong.kit_check.differences,[{sku:"99990006",expected:6,actual:2},{sku:"B210M1AXXX",expected:1,actual:0}]);
+    assert.equal((await order("op-no-kit-markers")).kit_check.reason,"no_kit_signals");
+    assert.equal((await order("unknown-channel")).kit_check.reason,"missing_channel");
+    assert.deepEqual((await order("duplicate-kit-sku")).kit_check.differences,[{sku:"S200M1XNAH",expected:1,actual:2}]);
+    const drive=async()=>{
+      for (let i=0;i<80;i++) {
+        const result=await call("/api/finance/preview/advance",{period:"2026-11"});
+        assert.equal(result.phase?.error||null,null);
+        if (!result.again) return;
+      }
+      assert.fail("preview did not reach ready");
+    };
+    await drive();
+    const route="/api/finance/settlements?period=2026-11";
+    const before=await call(route);
+    assert.equal(before.preview.phase,"ready");
+    DB.prepare("DELETE FROM preview_control WHERE id='starter_kit_policy'").bind().run();
+    const stale=await call(route);
+    assert.equal(stale.preview.phase,"work");
+    assert.equal(stale.items[0].can_confirm,false);
+    await drive();
+    const updated=await call(route);
+    assert.ok(updated.preview.version>before.preview.version);
+    const exceptions=await call("/api/finance/exceptions?period=2026-11");
+    assert.ok(exceptions.items.some(x=>x.order_id==="op-differences"&&x.issues.some(e=>e.code==="kit_review")));
+    assert.ok(exceptions.items.some(x=>x.order_id==="unknown-channel"&&x.issues.some(e=>e.code==="kit_scope_review")));
+    assert.ok(!exceptions.items.some(x=>x.order_id==="ce-first"||x.order_id==="standard-plus-addon"));
+
+    const reviewPath=orderRoute("op-differences")+"/review";
+    const review={code:"kit_review",action:"resolve",note:"核对后批准例外"};
+    await call(reviewPath,{...review,resolution:"4+6"},400);
+    await call(reviewPath,{...review,resolution:"special"});
+    const approved=await order("op-differences");
+    assert.equal(approved.kit_type,"特殊首包");
+    assert.equal(approved.eligible,1);
+    assert.equal(approved.commission_usd,wrong.commission_usd);
+    const priorLine=example.order_details.find(row=>row._id==="op-differences-99990006");
+    priorLine.lineitem_quantity="3";
+    priorLine._updatedAt=now+150;
+    example.customer.push({_id:"ce-first",_updatedAt:now+150});
+    example.order.find(row=>row._id==="ce-first").customer_type=op;
+    now+=62000;
+    assert.equal((await order("op-differences")).eligible,0);
+    await drive();
+    const refreshed=await call("/api/finance/exceptions?period=2026-11");
+    assert.ok(refreshed.items.some(x=>x.order_id==="ce-first"&&x.issues.some(e=>e.code==="kit_scope_review")));
+  } finally {
+    Object.assign(example,baseline);
+    Date.now=previousNow;
+    globalThis.fetch=previousFetch;
+  }
+});

@@ -1,6 +1,7 @@
 import { AppError, chinaDate, chunks, condition, dateMs, monthFilter, reference, references, relativeMonth } from "./crm.js";
 import { all, applyStaffCommission, configuredStaff, exchange, fxRows, hydrate, one, orderIndex, readJson, run, statement } from "./finance.js";
 import { orderScopeFilters } from "./order-scope.js";
+import { KIT_POLICY } from "./starter-kit.js";
 
 export const UNASSIGNED = "unassigned";
 const pageSize = 100;
@@ -9,6 +10,7 @@ const updateFields = {
   order:["_id","_updatedAt","customer","paid_at","financial_status_1","order_type","created_time"],
   order_details:["_id","_updatedAt","order"],
   order_details_discount:["_id","_updatedAt"],
+  customer:["_id","_updatedAt"],
   after_sales_order:["_id","_updatedAt","order"],
   refund_details:["_id","_updatedAt","_createdAt","order_no"],
   credit_note:["_id","_updatedAt","_createdAt","order_no"],
@@ -24,7 +26,7 @@ export const exceptionGroups = [
 ];
 
 export const categories = {
-  kit_review:"order",unknown_sku:"order",missing_customer:"order",missing_line_amount:"order",discount_missing:"order",
+  kit_review:"order",kit_scope_review:"order",unknown_sku:"order",missing_customer:"order",missing_line_amount:"order",discount_missing:"order",
   missing_currency:"rules",missing_staff:"rules",missing_rate:"rules",missing_fx:"rules",mixed_settlement_currency:"rules",
   missing_paid_at:"payments",refund_unallocated:"refunds",
 };
@@ -35,6 +37,10 @@ const paid = value=>["paid","refunded","partially_refunded"].includes(String(val
 const excluded = value=>["test_order","after_sales_order"].includes(value);
 const placeholdersFor = rows=>JSON.stringify(rows);
 const readControl = (db,id)=>one(db,"SELECT value FROM preview_control WHERE id=?",id);
+export async function hasCurrentKitPolicy(db) {
+  const row=await readControl(db,"starter_kit_policy");
+  return row?.value===JSON.stringify(KIT_POLICY);
+}
 const legacyRefund = `json_type(x.data,'$.refund_bases') IS NULL AND (
   json_array_length(x.data,'$.refund_items')>0 OR json_extract(x.data,'$.refund_before_usd')>0
   OR EXISTS(SELECT 1 FROM preview_link l WHERE l.period=x.period AND l.order_id=x.order_id AND l.kind='refund_details'))`;
@@ -83,6 +89,12 @@ export async function queueOrders(db,ids) {
   if (!ids.length) return;
   const data=JSON.stringify(ids);
   await queuePredicate(db,"WHERE p.order_id IN (SELECT value FROM json_each(?))",[data]);
+}
+
+export async function queueKitPreviews(db) {
+  if (await hasCurrentKitPolicy(db)) return;
+  await queuePredicate(db,"WHERE p.kind='first' AND p.period NOT LIKE 'orders%'");
+  await saveControl(db,"starter_kit_policy",KIT_POLICY);
 }
 
 export async function checkRules(db) {
@@ -162,6 +174,11 @@ async function sourceChanges(db,kind,rows) {
   if (kind==="order") {await queueOrderChanges(db,rows);return;}
   if (kind==="sales_staff"||kind==="currency") {await queuePredicate(db);return;}
   const ids=rows.map(r=>reference(r._id)).filter(Boolean);
+  if (kind==="customer") {
+    await queuePredicate(db,`WHERE p.kind='first' AND p.period NOT LIKE 'orders%'
+      AND p.customer_id IN (SELECT value FROM json_each(?))`,[JSON.stringify(ids)]);
+    return;
+  }
   const linked=await all(db,`SELECT period,order_id AS id FROM preview_link WHERE kind=?
      AND source_id IN(SELECT value FROM json_each(?))`,kind,JSON.stringify(ids));
   const changedOrderIds=rows.flatMap(r=>references(r.order||r.order_no));
@@ -297,7 +314,7 @@ function derive(period,result,quotes) {
     ?commissions.some(r=>r.payment_status==="review")
     :paid(order.financial_status)&&order.paid_at&&chinaDate(order.paid_at).slice(0,7)===period&&!excluded(order.order_type);
   if (!matches||!commissions.length) return null;
-  const people=commissions.map(x=>converted(x,quotes));
+  const people=commissions.map(({kit_check,...entry})=>converted(entry,quotes));
   const issues=new Map();
   for (const row of people) {
     for (const e of row.exceptions||[]) {

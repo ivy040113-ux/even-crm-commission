@@ -2,7 +2,7 @@ import { AppError, dateMs, monthCheck } from "./crm.js";
 import { all, applicableStaff, configuredPeople, ensurePresetStaff, one, readJson, round, run, staffRevision, staffRevisionSQL, statement, visibleAdjustment, visibleBatch } from "./finance.js";
 import { orderScope } from "./order-scope.js";
 import { batchList, collectCarryRefunds } from "./settlements.js";
-import { UNASSIGNED, categories, checkRules, checkSources, ensureMonths, exceptionGroups, lease, monthWindow, processMonth, queueOrders, repriceStaff, scanMonth } from "./preview-store.js";
+import { UNASSIGNED, categories, checkRules, checkSources, ensureMonths, exceptionGroups, hasCurrentKitPolicy, lease, monthWindow, processMonth, queueKitPreviews, queueOrders, repriceStaff, scanMonth } from "./preview-store.js";
 
 const previewRow=(db,period)=>one(db,`SELECT m.*,(SELECT count(*) FROM preview_queue q WHERE q.period=m.period) AS remaining
   FROM preview_month m WHERE m.period=?`,period);
@@ -118,6 +118,7 @@ export async function advance(crm,db,period,unassignedFirst=false,orderQuery=nul
     await ensureMonths(db,period);
     if (browse) await run(db,"INSERT OR IGNORE INTO preview_month(period) VALUES(?)",browse.id);
     const rev=await staffRevision(db);
+    await queueKitPreviews(db);
     await checkRules(db);
     await run(db,"UPDATE preview_month SET phase='work' WHERE phase='ready' AND staff_rev<>? AND period NOT LIKE 'orders%'",rev);
     const live=await checkSources(crm,db);
@@ -188,9 +189,10 @@ export async function overviewPreview(db,period) {
 
 export async function settlementPreview(db,q,revision) {
   const period=monthCheck(q.get("period"));
-  const [month,formal,update,rev]=await Promise.all([
-    previewRow(db,period),batchList(db,new URLSearchParams({period})),lastCheck(db),revision??staffRevision(db)]);
+  const [month,formal,update,rev,kitCurrent]=await Promise.all([
+    previewRow(db,period),batchList(db,new URLSearchParams({period})),lastCheck(db),revision??staffRevision(db),hasCurrentKitPolicy(db)]);
   const ready=refreshInfo(month,rev);
+  if (!kitCurrent&&ready.phase==="ready") Object.assign(ready,{phase:"work",stale:true});
   const rows=currentSummary(month,rev)?.rows||[];
   const staffWithPreview=new Set(rows.map(r=>r.staff_id));
   const batches=new Map(formal.items.map(r=>[r.staff_id,r]));
@@ -284,6 +286,7 @@ export async function confirmPreview(crm,db,actor,body) {
   const staff=typeof body.staff_id==="string"?body.staff_id:"";
   if (!staff||!Number.isInteger(body.version)||body.version<1) throw new AppError("预览版本无效");
   const result=await lease(db,async()=>{
+    await queueKitPreviews(db);
     await checkRules(db);
     const rev=Number((await one(db,"SELECT value FROM preview_control WHERE id='rules'"))?.value||0);
     const checked=await checkSources(crm,db,{force:true});

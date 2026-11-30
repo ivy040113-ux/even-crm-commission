@@ -42,7 +42,7 @@ function parseJSON(value, fallback = {}) { try { return JSON.parse(value || "");
 const STATUS = {preview:"实时预览",draft:"旧草稿", confirmed:"已确认", locked:"已锁定", paid:"已支付"};
 const KIND = {first:"首包", reorder:"Reorder", after_sales:"售后单", after_sales_order:"售后单", test:"测试单", test_order:"测试单"};
 const EXCEPTIONS = {
-  kit_review:"首包配置异常", payment_conflict:"付款状态冲突", missing_paid_at:"缺少最终回款日期",
+  kit_review:"首包配置异常", kit_scope_review:"首包套装待确认", payment_conflict:"付款状态冲突", missing_paid_at:"缺少最终回款日期",
   refund_unallocated:"退款未分摊到 SKU", discount_missing:"折扣金额未同步", missing_currency:"缺订单币种", missing_line_amount:"缺计佣商品单价或数量", missing_staff:"缺销售顾问",
   missing_rate:"销售未绑定费率", missing_customer:"订单缺客户", unknown_sku:"SKU 未归类",
   no_commissionable:"无计佣主品", test_order:"测试单", after_sales_order:"售后单不计正佣金",
@@ -378,13 +378,15 @@ async function loadOrders() {
     <tbody>${rows||emptyRow(6,d.error|| (d.phase==="ready"?"暂无匹配订单":"正在更新订单…"))}</tbody>`;
 }
 function reviewControl(code) {
-  if (code === "kit_review") return `<label>复核结果<select class="input review-resolution"><option value="">请选择</option><option value="4+6">确认 4+6</option><option value="4+11+1">确认 4+11+1</option><option value="special">确认特殊首包</option></select></label>`;
+  if (code === "kit_review" || code === "kit_scope_review") {
+    return `<label>复核结果<select class="input review-resolution"><option value="">请选择</option>${code==="kit_scope_review"?'<option value="non_kit">确认无需套装校验</option>':""}<option value="special">批准按特殊首包结算</option></select></label>`;
+  }
   if (code === "missing_paid_at") return `<label>最终回款日期<input class="input review-resolution" type="date" /></label>`;
   if (code === "unknown_sku") return `<span class="tiny">确认 SKU 边界后批准；请填写判断依据</span>`;
   return "";
 }
 function reviewBoxes(orderId, exceptions) {
-  const reviewable = new Set(["kit_review","missing_paid_at","unknown_sku"]);
+  const reviewable = new Set(["kit_review","kit_scope_review","missing_paid_at","unknown_sku"]);
   return (exceptions || []).filter(e => reviewable.has(typeof e === "string" ? e : e.code)).map(e => {
     const code = typeof e === "string" ? e : e.code;
     const message = typeof e === "string" ? (EXCEPTIONS[code] || code) : (e.message || EXCEPTIONS[code] || code);
@@ -397,6 +399,7 @@ async function openOrder(id) {
   const staffNames = Object.fromEntries((state.meta.staff || []).map(s => [s.staff_id,s.name]));
   const orderTotal = o.total_fcy ?? (o.currency === "USD" ? o.total_usd : null);
   const refundReview = d.commissions.some(c=>c.exceptions?.some(e=>e.code==="refund_unallocated"));
+  const kitCheck = d.commissions[0]?.kit_check;
   const paymentStatus = {paid:"已全额回款", partial:"部分回款", review:"待核对", pending:"待回款"}[d.commissions[0]?.payment_status];
   const exclusionReason = o.order_type === "after_sales_order" ? "售后单不产生正佣金"
     : o.order_type === "test_order" ? "测试单不计佣"
@@ -411,6 +414,7 @@ async function openOrder(id) {
         锁定前已扣退款 ${money(c.refund_before_usd,c.currency)} · 当前应计 ${money(c.commission_usd,c.currency)}${c.signing_fee?` · 签约费 ${money(c.signing_fee,c.signing_fee_currency)}`:""}<br>
         ${c.eligible?`<span class="tag ok">${esc(c.paid_month)} 可结算</span>`:`<span class="tag warn">暂不可结算</span>`} ${exceptionTags(c.exceptions)}</div>
         ${reviewBoxes(o.order_id,c.exceptions)}`;}).join("")||'<div class="empty">尚未重算应计佣金</div>'}</div>
+    ${kitCheck?.differences?.length? `<div class="drawer-section"><h3>套装数量差异 · ${esc(kitCheck.option)}</h3><div class="table-wrap"><table><thead><tr><th>SKU</th><th class="num">PRD 数量</th><th class="num">订单数量</th></tr></thead><tbody>${kitCheck.differences.map(row=>`<tr><td>${esc(row.sku)}</td><td class="num">${fmt(row.expected,0)}</td><td class="num">${fmt(row.actual,0)}</td></tr>`).join("")}</tbody></table></div></div>`:""}
     <div class="drawer-section"><h3>订单行与折扣</h3><div class="table-wrap"><table><thead><tr><th>SKU / 商品</th><th class="num">数量</th><th class="num">金额 ${esc(o.currency||"")}</th><th class="num">折扣 ${esc(o.currency||"")}</th><th class="num">折后 ${esc(o.currency||"")}</th><th>计佣</th><th>销售</th></tr></thead><tbody>${d.lines.map(l=>`<tr><td>${esc(l.sku||"—")}<div class="tiny">${esc(l.title||"")}</div></td><td class="num">${fmt(l.qty,0)}</td><td class="num">${fmt(l.gross_order_currency)}</td><td class="num">${fmt(l.discount_order_currency)}</td><td class="num">${fmt(l.net_order_currency)}</td><td>${commissionable.has(l.line_id)?'<span class="tag ok">计佣</span>':'<span class="tag">不计</span>'}</td><td>${esc(staffNames[l.consultant_id]||l.consultant_id||"—")}</td></tr>`).join("")||emptyRow(7)}</tbody></table></div></div>
     <details class="drawer-section order-invoices" data-invoice-order="${esc(o.order_id)}"><summary>发票</summary><div class="invoice-results" aria-live="polite"></div></details>
     ${d.refunds.length ? `<div class="drawer-section"><h3>退款明细</h3><div class="table-wrap"><table>
