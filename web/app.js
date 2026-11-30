@@ -51,8 +51,8 @@ const EXCEPTIONS = {
 const EXCEPTION_GROUPS = {order:"订单与商品",rules:"人员与结算规则",payments:"回款待核对",refunds:"退款与调整"};
 const TITLES = {
   dashboard:"总览",
-  settlements:"月度结算",
-  accruals:"发货计提",
+  settlements:"应结销售佣金",
+  accruals:"订单应计佣金",
   orders:"订单佣金",
   exceptions:"异常中心",
   rules:"人员管理"
@@ -126,7 +126,7 @@ async function activate(tab) {
   });
   $$(".tab-panel").forEach(p => p.classList.toggle("active", p.dataset.panel === tab));
   $("#pageTitle").textContent = TITLES[tab];
-  $("#periodLabel").textContent = tab==="orders" ? "下单月" : tab==="accruals" ? "CI 月" : "结算月";
+  $("#periodLabel").textContent = tab==="orders" ? "下单月" : tab==="accruals" ? "CI 应计月" : "应结月";
   $("#periodPicker").classList.toggle("hidden", tab==="rules");
   history.replaceState(null, "", `#${tab}`);
   await guard(loadCurrent);
@@ -253,19 +253,19 @@ async function loadAccruals() {
   state.accrualPage=data.page;
   state.accrualPages=data.pages;
   state.accrualRows=data.items;
-  $("#accrualCount").textContent=`共 ${data.total} 张`;
+  $("#accrualCount").textContent=`共 ${data.total} 条`;
   $("#accrualPage").textContent=`第 ${data.pages?data.page:0} / ${data.pages} 页`;
   $('[data-action="accruals-prev"]').disabled=data.page<=1;
   $('[data-action="accruals-next"]').disabled=data.page>=data.pages;
-  const rows=data.items.map(row=>`<tr><td><button class="btn btn-mini" data-action="open-accrual" data-id="${esc(row.ci_id)}">${esc(row.ci_no||row.ci_id)}</button></td>
+  const rows=data.items.map(row=>`<tr><td><button class="btn btn-mini" data-action="open-accrual" data-id="${esc(row.ci_id+":"+row.staff_id)}">${esc(row.ci_no||row.ci_id)}</button></td>
     <td>${esc(row.store_name||"—")}</td><td>${esc(row.staff_name)}</td><td>${dateText(row.shipped_at)}</td>
     <td class="num">${money(row.base,row.currency)}</td><td class="num strong">${money(row.commission,row.currency)}
       ${row.issues.length?`<div class="tiny">${esc(row.issues[0])}</div>`:""}</td><td class="num">${row.signing_fee?money(row.signing_fee,row.signing_currency):fmt(row.signing_fee)}</td></tr>`).join("");
-  $("#accrualsTable").innerHTML=headings+`<tbody>${rows||emptyRow(7,"暂无发货计提")}</tbody>`;
+  $("#accrualsTable").innerHTML=headings+`<tbody>${rows||emptyRow(7,"暂无订单应计")}</tbody>`;
 }
 
 function openAccrual(id) {
-  const row=state.accrualRows.find(item=>item.ci_id===id);
+  const row=state.accrualRows.find(item=>item.ci_id+":"+item.staff_id===id);
   if (!row) return;
   const fields=[["订单",esc(row.order_name||"—")],["类型",kindTag(row.order_kind)],["门店",esc(row.store_name||"—")],
     ["销售",esc(row.staff_name)],["CI 日期",dateText(row.invoice_at)],["费率",row.rate==null?"—":fmt(row.rate*100)+"%"],
@@ -276,9 +276,38 @@ function openAccrual(id) {
     <td class="num">${fmt(line.qty,0)}</td><td class="num">${money(line.amount,row.currency)}</td>
     <td>${dateText(line.shipped_at)}</td><td>${line.included?"是":"否"}</td></tr>`).join("");
   openDrawer(row.ci_no||row.ci_id,`<div class="drawer-section info-grid">${info}</div>
+    ${row.commission_id?`<div class="drawer-section"><button class="btn" data-action="open-commission" data-id="${esc(row.commission_id)}">查看统一台账</button></div>`:""}
     ${issues?`<div class="drawer-section">${issues}</div>`:""}
     <div class="drawer-section table-wrap"><table><thead><tr><th>SKU / 商品</th><th class="num">发货数量</th>
       <th class="num">折后金额</th><th>发货日期</th><th>计提</th></tr></thead><tbody>${lines||emptyRow(5)}</tbody></table></div>`);
+}
+
+async function openCommission(id) {
+  const d=await api(`/api/finance/commissions/${encodeURIComponent(id)}`);
+  const first=d.accrual_entries[0]?.detail;
+  const orderName=d.order_name||first?.order_name||d.batches[0]?.data?.order_name||d.order_id;
+  const status={pending:"待形成",accrued:"已应计",review:"待复核",eligible:"满足应结条件"};
+  const info=[["订单",esc(orderName)],["销售",esc(d.staff_name)],["订单类型",esc(KIND[d.order_kind]||d.order_kind||"—")],
+    ["下单日期",dateText(d.order_date)],["计佣基数",money(d.base_amount,d.currency)],["订单应计",money(d.commission_amount,d.currency)],
+    ["回款状态",esc({paid:"已全额回款",partial:"部分回款",review:"待核对",pending:"待回款"}[d.payment_status]||"—")],
+    ["应结月",esc(d.payable_month||"—")],["应结金额",money(d.settlement_amount,d.settlement_currency)],
+    ["适用规则版本",esc(d.rule_version||"—")]].map(([k,v])=>`<div class="info-item"><label>${k}</label><div>${v}</div></div>`).join("");
+  const accruals=d.accrual_entries.map(entry=>{
+    const detail=entry.detail||{};
+    return `<tr><td>${esc(detail.ci_no||entry.source_id)}</td><td>${esc(entry.period)}</td><td class="num">${money(detail.base,entry.currency)}</td>
+      <td class="num">${money(entry.amount,entry.currency)}</td><td class="num">${money(entry.signing_fee,entry.signing_currency)}</td>
+      <td><span class="tag ${entry.issues.length?"warn":"ok"}">${entry.issues.length?esc(entry.issues[0]):"已应计"}</span></td></tr>`;
+  }).join("");
+  const batches=d.batches.map(batch=>`<tr><td>${esc(batch.period)}</td><td>${esc(STATUS[batch.status]||batch.status)}</td>
+    <td class="num">${money(batch.data?.payable_amount,batch.currency)}</td></tr>`).join("");
+  openDrawer(`${orderName} · 统一佣金台账`,`<div class="drawer-section"><div class="tiny">${esc(d.commission_id)}</div>
+    <div class="info-grid">${info}</div><button class="btn btn-mini" data-action="open-order" data-id="${esc(d.order_id)}">查看订单</button></div>
+    <div class="drawer-section"><h3>订单应计明细 <span class="tag ${d.accrual_status==="review"?"warn":""}">${esc(status[d.accrual_status]||d.accrual_status)}</span></h3>
+      <div class="table-wrap"><table><thead><tr><th>CI</th><th>应计月</th><th class="num">基数</th><th class="num">商品应计</th><th class="num">签约费</th><th>状态</th></tr></thead>
+      <tbody>${accruals||emptyRow(6,"尚未形成 CI 应计")}</tbody></table></div></div>
+    <div class="drawer-section"><h3>实际回款应结 <span class="tag ${d.settlement_status==="review"?"warn":d.settlement_status==="eligible"?"ok":""}">${esc(status[d.settlement_status]||d.settlement_status)}</span></h3>
+      <p class="card-sub">订单应计按 CI 月归集；实际回款应结在全额回款月形成，两者共用上方人员、商品范围、费率与签约费规则。</p></div>
+    ${batches?`<div class="drawer-section"><h3>历史结算记录</h3><div class="table-wrap"><table><thead><tr><th>期间</th><th>状态</th><th class="num">金额</th></tr></thead><tbody>${batches}</tbody></table></div></div>`:""}`);
 }
 
 async function exportMonthly() {
@@ -345,7 +374,7 @@ async function openLiveOrders(button) {
   const period=button.dataset.period,staff_id=button.dataset.staff,currency=button.dataset.currency;
   const d=await api(`/api/finance/preview/orders?${qs({period,staff_id,currency,page:button.dataset.page})}`);
   const attrs=`data-period="${esc(period)}" data-staff="${esc(staff_id)}" data-currency="${esc(currency)}"`;
-  const rows=d.items.map(x=>`<tr><td><button class="btn btn-mini" data-action="open-order" data-id="${esc(x.order_id)}">${esc(x.order_name||x.order_id)}</button></td><td>${dateText(x.paid_at)}</td><td class="num">${money(x.commission,x.currency)}</td><td class="num">${money(x.settlement_amount,currency)}</td></tr>`).join("");
+  const rows=d.items.map(x=>`<tr><td><button class="btn btn-mini" data-action="open-order" data-id="${esc(x.order_id)}">${esc(x.order_name||x.order_id)}</button></td><td>${dateText(x.paid_at)}</td><td class="num">${money(x.commission,x.currency)}</td><td class="num">${money(x.settlement_amount,currency)}</td><td>${x.commission_id?`<button class="btn btn-mini" data-action="open-commission" data-id="${esc(x.commission_id)}">统一台账</button>`:"—"}</td></tr>`).join("");
   const pager=`<div class="pager"><button class="btn btn-mini" data-action="open-preview-orders" ${attrs} data-page="${d.page-1}" ${d.page<=1?"disabled":""}>上一页</button><span>第 ${d.page} 页 · 共 ${d.total} 笔</span><button class="btn btn-mini" data-action="open-preview-orders" ${attrs} data-page="${d.page+1}" ${d.page*d.size>=d.total?"disabled":""}>下一页</button></div>`;
   const status=freshness(d.preview);
   const amounts=[["商品佣金",d.summary.product_amount],["签约费",d.summary.signing_amount],["退款调整",d.summary.adjustment_amount],["应付佣金",d.summary.payable_amount]]
@@ -353,7 +382,7 @@ async function openLiveOrders(button) {
   const adjustments=(d.summary.adjustments||[]).map(a=>`<tr><td><button class="btn btn-mini" data-action="open-order"
     data-id="${esc(a.order_id)}">${esc(a.order_name)}</button></td><td>${esc(a.reason)}</td><td class="num">${money(-a.applied,currency)}</td></tr>`).join("");
   openDrawer(`${d.summary.staff_name} · ${period}`,`<div class="drawer-section info-grid">${amounts}</div>
-    ${status ? `<p class="card-sub">${esc(status)}</p>` : ""}<div class="table-wrap"><table><thead><tr><th>订单</th><th>回款日期</th><th class="num">商品佣金</th><th class="num">结算金额</th></tr></thead><tbody>${rows||emptyRow(4)}</tbody></table></div>${pager}
+    ${status ? `<p class="card-sub">${esc(status)}</p>` : ""}<div class="table-wrap"><table><thead><tr><th>订单</th><th>回款日期</th><th class="num">商品佣金</th><th class="num">结算金额</th><th>台账</th></tr></thead><tbody>${rows||emptyRow(5)}</tbody></table></div>${pager}
     ${adjustments?`<div class="drawer-section"><h3>退款调整</h3><div class="table-wrap"><table><thead><tr><th>订单</th><th>原因</th><th class="num">调整金额</th></tr></thead><tbody>${adjustments}</tbody></table></div></div>`:""}`);
 }
 async function openBatch(id) {
@@ -432,6 +461,7 @@ async function openOrder(id) {
     <div class="drawer-section"><h3>佣金计算与资格</h3>${d.commissions.map(c=>{
       const pre=c.pre_refund_commission_usd||0;
       return `<div class="formula"><strong>${esc(c.staff_name)} · ${esc(KIND[c.order_kind]||c.order_kind)} ${esc(c.kit_type||"")}</strong><br>
+        ${c.commission_id?`<button class="btn btn-mini" data-action="open-commission" data-id="${esc(c.commission_id)}">查看统一台账</button><br>`:""}
         <code>折后计佣净额 ${money(c.net_base_usd,c.currency)} × ${c.rate==null?"—":(c.rate*100).toFixed(2)+"%"} = ${money(pre,c.currency)}</code><br>
         ${c.commission_rule?`<span class="tiny">适用费率 · ${c.commission_rule.effective_at?dateTime(c.commission_rule.effective_at):"首版"}</span><br>`:""}
         退款冲减 ${money(c.refund_before_usd,c.currency)} · 当前应计 ${money(c.commission_usd,c.currency)}${c.signing_fee?` · 签约费 ${money(c.signing_fee,c.signing_fee_currency)}`:""}<br>
@@ -631,6 +661,7 @@ document.addEventListener("click", event => {
   guard(async()=>{
     if (action === "open-preview-orders") return openLiveOrders(el);
     if (action === "open-accrual") return openAccrual(el.dataset.id);
+    if (action === "open-commission") return openCommission(el.dataset.id);
     if (action === "accruals-prev") {if(state.accrualPage>1) state.accrualPage--; return loadAccruals();}
     if (action === "accruals-next") {if(state.accrualPage<state.accrualPages) state.accrualPage++; return loadAccruals();}
     if (action === "export-period") return exportMonthly();

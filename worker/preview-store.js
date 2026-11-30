@@ -2,6 +2,7 @@ import { AppError, chinaDate, chunks, condition, dateMs, monthFilter, reference,
 import { all, applyStaffCommission, exchange, fxRows, hydrate, one, orderIndex, readJson, run, staffCommissionRules, STAFF_RULE_POLICY, statement } from "./finance.js";
 import { orderScopeFilters } from "./order-scope.js";
 import { KIT_POLICY } from "./starter-kit.js";
+import { saveConvertedSettlementLedger, saveSettlementLedger } from "./ledger.js";
 
 export const UNASSIGNED = "unassigned";
 const pageSize = 100;
@@ -338,6 +339,8 @@ export async function repriceStaff(db,period) {
       FROM json_each(?) j WHERE i.period=? AND i.order_id=json_extract(j.value,'$.order_id')
        AND i.staff_id=json_extract(j.value,'$.staff_id')`,JSON.stringify(part),period)));
   }
+  await saveSettlementLedger(db,updated);
+  await saveConvertedSettlementLedger(db,period,updated);
   await run(db,`INSERT OR IGNORE INTO order_commission_rule(order_id,staff_id,version_id,order_date,data,calculated_at)
     SELECT order_id,staff_id,json_extract(data,'$.commission_rule.version_id'),json_extract(data,'$.order_date'),
       json_extract(data,'$.commission_rule'),? FROM preview_item
@@ -419,6 +422,7 @@ export async function processMonth(crm,db,period,browse) {
       FROM json_each(?)`,period,JSON.stringify(results.flatMap(r=>r.links))),
     statement(db,`DELETE FROM preview_queue WHERE period=? AND order_id IN(SELECT value FROM json_each(?))`,period,values),
   ];
+  await saveConvertedSettlementLedger(db,period,results.flatMap(result=>result.items.map(item=>item.data)));
   await db.batch(commands);
   return true;
 }

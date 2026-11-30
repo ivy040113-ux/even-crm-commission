@@ -2,6 +2,12 @@ import seeds from "./rule-seeds.json";
 import { orderScope } from "./order-scope.js";
 import { KIT_POLICY, checkStarterKit, starterKitReviewApproved } from "./starter-kit.js";
 import { AppError, chinaDate, chunks, condition, dateMs, fields, mapLimited, monthCheck, monthFilter, number, reference, references, relativeMonth } from "./crm.js";
+import {
+  calculateCommissionTerms, commissionId, isCommissionableLine, orderKindFor,
+  ruleAtOrderDate, shouldFlagUnknownSku,
+} from "./commission-engine.js";
+import { saveSettlementLedger } from "./ledger.js";
+export { ruleAtOrderDate } from "./commission-engine.js";
 
 const paidStatuses = new Set(["paid","refunded","partially_refunded"]);
 const invalidKinds = new Set(["test_order","after_sales_order"]);
@@ -52,7 +58,7 @@ function skuRows(overrides) {
   const frame = map.get("99990006");
   if (frame) {
     frame.commissionable=0;
-    frame.note="首包眼镜含 RF 并计佣；Reorder 不计佣";
+    frame.note="首包眼镜含 RF 并计佣；Reorder 随商品行统一计佣";
   }
   for (const override of overrides) map.set(override.sku_key,{...map.get(override.sku_key),...override});
   return [...map.values()];
@@ -138,13 +144,6 @@ export async function staffCommissionRules(db,configured) {
     byStaff.get(row.entity_id).push(row);
   }
   return new Map([...current].map(([id,rule])=>[id,{...rule,versions:staffTimeline(rule,byStaff.get(id)||[]).versions}]));
-}
-
-export function ruleAtOrderDate(staffRule,orderDate) {
-  const versions=staffRule?.versions;
-  if (!versions) return null;
-  if (orderDate==null&&versions.length>1) return null;
-  return versions.findLast(version=>version.effective_at===null||version.effective_at<=orderDate);
 }
 
 export async function saveOrderRuleSnapshots(db,commissions) {
@@ -300,26 +299,28 @@ function paidInfo(order, reviews) {
 
 export function applyStaffCommission(row,staffRule) {
   const rule=ruleAtOrderDate(staffRule,row.order_date);
-  const rate=rule?.[row.order_kind==="first"?"starter_rate":"reorder_rate"]??null;
-  const pre=round(row.net_base_usd*(rate||0),6);
+  const terms=calculateCommissionTerms({base:row.net_base_usd,orderKind:row.order_kind,rule,
+    includeSigningFee:row.order_kind==="first"&&!(row.exceptions||[]).some(x=>x.code==="no_commissionable")});
+  const rate=terms.rate;
+  const pre=terms.productCommission??0;
   const refundItems=rate>0?(row.refund_bases||[]).map(({base,...event})=>({...event,amount:base*rate})):[];
   const refund=round(Math.min(pre,refundItems.reduce((n,x)=>n+x.amount,0)),6);
   const exceptions=(row.exceptions||[]).filter(x=>!["missing_rate","missing_order_date"].includes(x.code));
   if (row.staff_id&&!staffRule) exceptions.push({code:"missing_rate",message:"销售未配置佣金规则"});
   if (staffRule&&!rule) exceptions.push({code:"missing_order_date",message:"订单缺少下单时间，无法确认适用费率"});
-  const fee=row.order_kind==="first"&&!exceptions.some(x=>x.code==="no_commissionable")?(rule?.signing_fee||0):0;
+  const fee=terms.signingFee??0;
   const safeFee=fee*(pre?Math.max(0,Math.min(1,(pre-refund)/pre)):1);
   const eligible=Number(row.payment_status==="paid"&&!!row.paid_month&&!exceptions.length&&(pre>0||fee>0));
-  return {...row,eligible,exceptions,rate,rule_id:staffRule?.rule_id??null,commission_rule:rule,
+  return {...row,commission_id:commissionId(row.order_id,row.staff_id),eligible,exceptions,rate,rule_id:staffRule?.rule_id??null,commission_rule:rule,
     settlement_currency:rule?.settlement_currency,
     pre_refund_commission_usd:pre,refund_before_usd:refund,commission_usd:round(Math.max(0,pre-refund),6),
-    signing_fee:fee,signing_fee_due:safeFee,signing_fee_currency:rule?.signing_fee_currency,refund_items:refundItems};
+    signing_fee:fee,signing_fee_due:safeFee,signing_fee_currency:terms.signingCurrency,refund_items:refundItems};
 }
 
 export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[], afterSales=[], refundCutoffs=new Map()) {
   if (isExcluded({order_type:order.order_type,financial_status_1:order.financial_status})) return [];
-  const isFirst=order.order_id===firstId;
-  const order_kind=isFirst?"first":"reorder";
+  const order_kind=orderKindFor(order.order_id,firstId);
+  const isFirst=order_kind==="first";
   const kit_check=isFirst?checkStarterKit(order.customer_channel,lines):null;
   const kitReview=reviews.get(kit_check?.code);
   const kitApproved=starterKitReviewApproved(kit_check,kitReview);
@@ -351,9 +352,9 @@ export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[
     const local=lineIssues.get(line.consultant_id)||[];
     lineIssues.set(line.consultant_id,local);
     const rule=classify(line.sku,r);
-    if (!rule && line.qty>0) local.push(issue("unknown_sku",`未归类 SKU：${line.sku||"（空）"}`));
+    if (shouldFlagUnknownSku(order_kind,line.sku,rule)&&line.qty>0) local.push(issue("unknown_sku",`未归类 SKU：${line.sku||"（空）"}`));
     if (line.has_discount&&line.discount_order_currency===null) local.push(issue("discount_missing","订单行关联的原币折扣无法读取"));
-    const included=rule&&(rule.commissionable||(isFirst&&line.sku==="99990006"&&rule.kit_role==="reserved_frame"));
+    const included=isCommissionableLine(order_kind,line.sku,rule);
     if (included&&line.gross_order_currency===null) local.push(issue("missing_line_amount","计佣商品缺原币单价或数量"));
     return included?{line,rule}:null;
   }).filter(Boolean);
@@ -366,7 +367,7 @@ export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[
     if (line.discount_order_currency!==null) line.discount_order_currency=round(discount,6);
     if (line.gross_order_currency!==null&&line.discount_order_currency!==null) line.net_order_currency=round(net,6);
     const items=group.get(line.consultant_id)||[];
-    items.push({line_id:line.line_id,sku:line.sku,title:line.title,qty:line.qty,category:rule.category,kit_role:rule.kit_role,
+    items.push({line_id:line.line_id,sku:line.sku,title:line.title,qty:line.qty,category:rule?.category||"reorder_product",kit_role:rule?.kit_role||null,
       currency:order.currency,gross_usd:round(gross,6),discount_usd:round(discount,6),net_usd:round(net,6),
       discount_source:useHeader?"订单头折扣按计佣商品分摊":line.has_discount?"CRM 行级折扣":"无折扣"});
     group.set(line.consultant_id,items);
@@ -459,6 +460,7 @@ export async function hydrate(crm,db,source,{customerNames=false,preview=false}=
     return {order,lines,commissions,refunds,reviews,after_sales:relatedAfter.map(afterSale),links};
   });
   await saveOrderRuleSnapshots(db,results.flatMap(result=>result.commissions));
+  await saveSettlementLedger(db,results.flatMap(result=>result.commissions));
   return results;
 }
 
@@ -517,7 +519,7 @@ export async function getOrders(crm,db,q) {
   }
   return {items:ids.map(id=>byId.get(id)).filter(r=>r?.commissions.length).map(r=>({
     order_id:r.order_id,order_name:r.order_name,order_type:r.order_type,paid_at:r.paid_at,
-    commissions:r.commissions.map(c=>({order_kind:c.order_kind,staff_id:c.staff_id,staff_name:c.staff_name,currency:c.currency,
+    commissions:r.commissions.map(c=>({commission_id:c.commission_id,order_kind:c.order_kind,staff_id:c.staff_id,staff_name:c.staff_name,currency:c.currency,
       commission_usd:c.commission_usd,signing_fee:c.signing_fee,signing_fee_currency:c.signing_fee_currency,
       eligible:c.eligible,payment_status:c.payment_status,paid_month:c.paid_month})),
   })),total,pages,page,size,phase:"ready"};

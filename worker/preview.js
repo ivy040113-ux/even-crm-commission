@@ -239,7 +239,7 @@ export async function previewDetails(db,q) {
   return {summary:details,preview:info(month),page,size,total:count.count,
     items:records.map(row=>{
       const data=readJson(row.data);
-      return {order_id:data.order_id,order_name:data.order_name,currency:data.currency,paid_at:data.paid_at,
+      return {commission_id:data.commission_id,order_id:data.order_id,order_name:data.order_name,currency:data.currency,paid_at:data.paid_at,
         commission:data.commission_usd,settlement_amount:data.settlement_amount??null};
     })};
 }

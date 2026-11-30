@@ -7,6 +7,7 @@ import { batchDetail, listAdjustments, manualAdjustment } from "./settlements.js
 import { advance, listExceptions, overviewPreview, previewDetails, settlementPreview } from "./preview.js";
 import { exportPeriod } from "./excel.js";
 import { listAccruals } from "./accruals.js";
+import { getCommissionLedger } from "./ledger.js";
 
 const json = (body,status=200)=>Response.json(body,{status,headers:{"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}});
 const staticFiles={
@@ -56,6 +57,12 @@ async function get(crm,db,url,env) {
     return settlementPreview(db,q);
   }
   if (path==="/api/finance/preview/orders") return previewDetails(db,q);
+  const commission=path.match(/^\/api\/finance\/commissions\/([^/]+)$/);
+  if (commission) {
+    const result=await getCommissionLedger(db,decodeURIComponent(commission[1]));
+    if (!result) throw new AppError("佣金台账不存在或尚未更新",404);
+    return result;
+  }
   if (path==="/api/finance/settlements/export") return exportPeriod(db,period);
   if (/^\/api\/finance\/settlements\/\d+$/.test(path)) return batchDetail(db,Number(path.split("/").at(-1)));
   if (path==="/api/finance/orders"||path==="/api/finance/exceptions") {

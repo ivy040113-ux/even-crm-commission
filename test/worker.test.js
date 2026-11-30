@@ -11,6 +11,7 @@ function sqlite() {
   db.exec(readFileSync("drizzle/0001_live_previews.sql","utf8"));
   db.exec(readFileSync("drizzle/0002_staff_visibility.sql","utf8"));
   db.exec(readFileSync("drizzle/0003_order_commission_rule.sql","utf8"));
+  db.exec(readFileSync("drizzle/0004_unified_commission_ledger.sql","utf8"));
   return {
     prepare(sql) {
       const query=db.prepare(sql);
@@ -588,7 +589,7 @@ test("starter kit checks apply to OP first orders and hold only unresolved kit d
       assert.equal(row.eligible,1,id);
     }
     const wrong=await order("op-differences");
-    assert.equal((await order("op-repeat")).net_base_usd,20);
+    assert.equal((await order("op-repeat")).net_base_usd,40);
     assert.equal(wrong.eligible,0);
     assert.deepEqual(wrong.kit_check.differences,[{sku:"99990006",expected:6,actual:2},{sku:"B210M1AXXX",expected:1,actual:0}]);
     assert.equal((await order("op-no-kit-markers")).kit_check.reason,"no_kit_signals");
@@ -653,7 +654,7 @@ test("starter kit checks apply to OP first orders and hold only unresolved kit d
   }
 });
 
-test("CI accrual uses shipped amounts and takes sales from the CI store",async()=>{
+test("CI accrual uses shipped amounts and order-line sales with a unified ledger",async()=>{
   const originalFetch=globalThis.fetch, baseline=structuredClone(example);
   globalThis.fetch=dummyFetch;
   const DB=sqlite(), env={DB,CRM_CLIENT_ID:"only-test-id",CRM_CLIENT_SECRET:"only-test-secret",CRM_NAMESPACE:"ci_accrual_test"};
@@ -670,7 +671,14 @@ test("CI accrual uses shipped amounts and takes sales from the CI store",async()
     example.customer.push({_id:"ci-store",client_name:"发货门店",sales_consultant:{_id:"owner"}},
       {_id:"hidden-store",client_name:"其他门店",sales_consultant:{_id:"unconfigured"}});
     example.order.find(row=>row._id==="first").customer_type="option_d714f6578e5";
-    example.order_details.push({_id:"case-item",order:{_id:"first"},lineitem_sku:"S200C1XXAH",lineitem_quantity:1,lineitem_title:"眼镜盒"});
+    example.order_details.push({_id:"case-item",order:{_id:"first"},sales_consultant:{_id:"s"},lineitem_sku:"S200C1XXAH",lineitem_quantity:1,lineitem_title:"眼镜盒"});
+    example.order_details.push({_id:"l-unconfigured",order:{_id:"current"},sales_consultant:{_id:"unconfigured"},
+      lineitem_sku:"S200M1XNAH",lineitem_quantity:1,lineitem_title:"未配置销售的商品",lineitem_price_fcy:60,lineitem_price_usd:120,
+      lookup_8e2853ef075:[]});
+    for (const [id,sku] of [["l-accessory","REORDER-ACCESSORY"],["l-shipping","SHIPPING"],["l-vat","VAT"]]) {
+      example.order_details.push({_id:id,order:{_id:"current"},sales_consultant:{_id:"s"},lineitem_sku:sku,
+        lineitem_quantity:1,lineitem_title:id,lineitem_price_fcy:20,lineitem_price_usd:20,lookup_8e2853ef075:[]});
+    }
     example.commercial_invoice=[];
     example.commercial_invoice_item=[];
     example.order_fulfillment_line=[];
@@ -688,27 +696,53 @@ test("CI accrual uses shipped amounts and takes sales from the CI store",async()
     sell("first-october","first",10,"ci-store",[["l-first",60],["case-item",10]]);
     sell("first-november","first",11,"ci-store",[["l-first",80]]);
     sell("reorder","current",11,"ci-store",[["l-current",100]]);
-    sell("unconfigured-ci","current",11,"hidden-store",[["l-current",20]]);
+    sell("reorder-accessory","current",11,"ci-store",[["l-accessory",30],["l-shipping",5],["l-vat",2]]);
+    sell("shared-ci","current",11,"ci-store",[["l-current",10],["l-unconfigured",5]]);
+    sell("unconfigured-ci","current",11,"hidden-store",[["l-unconfigured",20]]);
     sell("cancelled-ci","current",11,"ci-store",[["l-current",20]],{status:"option_22aeac6ec92"});
     sell("after-sale-ci","current",11,"ci-store",[["l-current",20]],{type:"after_sales"});
-    await call("/api/finance/rules/staff",{staff_id:"owner",starter_rate:.08,reorder_rate:.1,signing_fee:150,
+    await call("/api/finance/rules/staff",{staff_id:"s",starter_rate:.08,reorder_rate:.1,signing_fee:150,
       signing_fee_currency:"EUR",settlement_currency:"EUR"});
     const route="/api/finance/accruals?period=";
     const {items:[first]}=await call(route+"2026-10");
     assert.deepEqual([first.store_name,first.staff_name,first.base,first.commission,first.signing_fee],
-      ["发货门店","门店销售",60,4.8,150]);
+      ["发货门店","测试员工",60,4.8,150]);
     assert.equal(first.shipped_at,ms(10,2));
     assert.equal(first.lines[1].included,false);
+    assert.equal(first.commission_id,"first:s");
     const november=await call(route+"2026-11");
-    assert.equal(november.total,3);
+    assert.equal(november.total,7);
     const next=november.items.find(x=>x.ci_id==="first-november");
     assert.deepEqual([next.base,next.commission,next.signing_fee],[80,6.4,0]);
     const reorder=november.items.find(x=>x.ci_id==="reorder");
-    assert.deepEqual([reorder.staff_id,reorder.commission,reorder.order_kind,reorder.rate],["owner",10,"reorder",.1]);
+    assert.deepEqual([reorder.staff_id,reorder.commission,reorder.order_kind,reorder.rate],["s",10,"reorder",.1]);
+    assert.equal(reorder.commission_id,"current:s");
+    const accessory=november.items.find(x=>x.ci_id==="reorder-accessory");
+    assert.deepEqual([accessory.base,accessory.commission],[30,3]);
+    assert.equal(accessory.lines.find(x=>x.sku==="REORDER-ACCESSORY").included,true);
+    assert.equal(accessory.lines.find(x=>x.sku==="SHIPPING").included,false);
+    assert.equal(accessory.lines.find(x=>x.sku==="VAT").included,false);
+    const shared=november.items.filter(x=>x.ci_id==="shared-ci");
+    assert.equal(shared.length,2);
+    assert.deepEqual(new Set(shared.map(x=>x.staff_id)),new Set(["s","unconfigured"]));
+    assert.equal(shared.find(x=>x.staff_id==="s").commission,1);
     assert.equal(november.items.find(x=>x.ci_id==="cancelled-ci").commission,null);
+    const unconfigured=november.items.find(x=>x.ci_id==="unconfigured-ci");
+    assert.equal(unconfigured.staff_id,"unconfigured");
+    assert.equal(unconfigured.commission,null);
+    assert.ok(unconfigured.issues.includes("销售未配置佣金规则"));
     assert.equal((await call(route+"2026-11&staff_id=unconfigured")).total,0);
+    assert.equal((await call(route+"2026-11&staff_id=s")).total,5);
     assert.equal((await call("/api/finance/settlements?period=2026-11")).total,0);
-    assert.equal(DB.prepare("SELECT count(*) AS n FROM order_commission_rule WHERE staff_id='owner'").bind().first().n,2);
+    const order=await call("/api/finance/orders/current?invoices=0");
+    assert.equal(order.commissions[0].commission_id,"current:s");
+    const ledger=await call("/api/finance/commissions/current%3As");
+    assert.equal(ledger.payable_month,"2026-11");
+    assert.equal(ledger.settlement_status,"eligible");
+    assert.equal(ledger.accrual_entries.length,4);
+    assert.equal(ledger.accrual_entries.find(x=>x.source_id==="reorder").amount,10);
+    assert.equal(ledger.commission_amount,12.95);
+    assert.equal(DB.prepare("SELECT count(*) AS n FROM order_commission_rule WHERE staff_id='s'").bind().first().n,2);
   } finally {
     Object.assign(example,baseline);
     delete example.commercial_invoice_item;

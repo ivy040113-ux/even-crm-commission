@@ -57,16 +57,16 @@ export async function exportPeriod(db,specified) {
   if (!await one(db,`SELECT version FROM preview_month WHERE period=? AND version=? AND phase='ready'
       AND staff_rev=(${staffRevisionSQL})`,period,preview.version)) throw new AppError(updating,409);
   const sums=[["销售","结算币种","订单数","计算佣金","退款调整","应付佣金","结转下月"]];
-  const lines=[["订单号","销售","行类型","订单类型","下单日","全额回款月","订单原币","计佣净额","费率","商品佣金","签约费","签约币种","退款冲减","结算金额","结算币种"]];
-  const products=[["订单号","销售","订单行ID","SKU","商品类别","数量","首包角色","折前金额","折扣","计佣净额","折扣来源","订单原币"]];
+  const lines=[["订单号","佣金ID","销售","行类型","订单类型","下单日","全额回款月","订单原币","计佣净额","费率","商品佣金","签约费","签约币种","退款冲减","结算金额","结算币种"]];
+  const products=[["订单号","佣金ID","销售","订单行ID","SKU","商品类别","数量","首包角色","折前金额","折扣","计佣净额","折扣来源","订单原币"]];
   const exchange=[["结算月","销售","源币种","目标币种","汇率","100外币折人民币(源)","100外币折人民币(目标)","汇率日期","来源"]];
   const quotes=new Map();
   for (const record of records) {
     const line=readJson(record.data), d=readJson(line.detail);
-    lines.push([line.order_name,line.staff_name,"订单",line.order_kind,line.order_date?chinaDate(line.order_date):"",line.paid_month,
+    lines.push([line.order_name,line.commission_id,line.staff_name,"订单",line.order_kind,line.order_date?chinaDate(line.order_date):"",line.paid_month,
       line.currency,line.net_base_usd,line.rate,line.commission_usd,line.signing_fee_due,line.signing_fee_currency,line.refund_before_usd,
       line.settlement_amount,line.settlement_currency]);
-    for (const item of d.line_details||[]) products.push([line.order_name,line.staff_name,item.line_id,item.sku,item.category,item.qty,item.kit_role,
+    for (const item of d.line_details||[]) products.push([line.order_name,line.commission_id,line.staff_name,item.line_id,item.sku,item.category,item.qty,item.kit_role,
       item.gross_usd,item.discount_usd,item.net_usd,item.discount_source,line.currency]);
     for (const q of line.exchange_snapshot||[]) {
       quotes.set(JSON.stringify([line.staff_id,q.source,q.target]),[period,line.staff_name,q.source,q.target,q.rate,
@@ -75,7 +75,7 @@ export async function exportPeriod(db,specified) {
   }
   for (const row of monthly) {
     sums.push([row.staff_name,row.currency,row.order_count,row.original_amount,row.adjustment_amount,row.payable_amount,row.pending_offset]);
-    for (const a of row.adjustments||[]) lines.push([a.order_name,row.staff_name,"冲减","",null,period,
+    for (const a of row.adjustments||[]) lines.push([a.order_name,"",row.staff_name,"冲减","",null,period,
       null,null,null,null,null,null,null,-a.applied,row.currency]);
   }
   exchange.push(...quotes.values());
