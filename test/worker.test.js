@@ -481,7 +481,7 @@ test("starter kit checks apply to OP first orders and hold only unresolved kit d
     add("standard-large",op,{...small,"30510131":0,"30510134":1,"99990006":11,"99990003":1});
     add("ce-first",ce,{S200M1XNAH:2});
     add("op-differences",op,{...small,B210M1AXXX:0,B210M19XXX:1,"99990006":2});
-    add("op-repeat",op,{S200M1XNAH:1},"op-differences",2);
+    add("op-repeat",op,{S200M1XNAH:1,S200H1XXXX:1},"op-differences",2);
     add("op-no-kit-markers",op,{S200M1XNAH:1});
     add("unknown-channel",undefined,small);
     add("duplicate-kit-sku",op,{...small,S200M1XNAH:2});
@@ -493,6 +493,7 @@ test("starter kit checks apply to OP first orders and hold only unresolved kit d
       assert.equal(row.eligible,1,id);
     }
     const wrong=await order("op-differences");
+    assert.equal((await order("op-repeat")).net_base_usd,20);
     assert.equal(wrong.eligible,0);
     assert.deepEqual(wrong.kit_check.differences,[{sku:"99990006",expected:6,actual:2},{sku:"B210M1AXXX",expected:1,actual:0}]);
     assert.equal((await order("op-no-kit-markers")).kit_check.reason,"no_kit_signals");
@@ -521,6 +522,16 @@ test("starter kit checks apply to OP first orders and hold only unresolved kit d
     assert.ok(exceptions.items.some(x=>x.order_id==="op-differences"&&x.issues.some(e=>e.code==="kit_review")));
     assert.ok(exceptions.items.some(x=>x.order_id==="unknown-channel"&&x.issues.some(e=>e.code==="kit_scope_review")));
     assert.ok(!exceptions.items.some(x=>x.order_id==="ce-first"||x.order_id==="standard-plus-addon"));
+
+    DB.prepare("DELETE FROM preview_control WHERE id='sku_catalog:S200H1XXXX'").bind().run();
+    DB.prepare("UPDATE preview_order SET issues=? WHERE order_id='op-repeat'").bind(JSON.stringify([
+      {code:"unknown_sku",message:"未归类 SKU：S200H1XXXX",group:"order",blocking:true},
+    ])).run();
+    DB.prepare("UPDATE preview_item SET eligible=0 WHERE order_id='op-repeat'").bind().run();
+    await drive();
+    const chain=DB.prepare("SELECT issues FROM preview_order WHERE order_id='op-repeat'").bind().first();
+    assert.deepEqual(JSON.parse(chain.issues),[]);
+    assert.equal(DB.prepare("SELECT eligible FROM preview_item WHERE order_id='op-repeat'").bind().first().eligible,1);
 
     const reviewPath=orderRoute("op-differences")+"/review";
     const review={code:"kit_review",action:"resolve",note:"核对后批准例外"};

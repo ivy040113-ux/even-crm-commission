@@ -98,6 +98,13 @@ export async function queueKitPreviews(db) {
 }
 
 export async function checkRules(db) {
+  const chainCatalogUpdate="sku_catalog:S200H1XXXX";
+  if (!await readControl(db,chainCatalogUpdate)) {
+    const issue="未归类 SKU：S200H1XXXX";
+    await queuePredicate(db,`WHERE instr(p.issues,?)>0 AND EXISTS (SELECT 1 FROM json_each(p.issues) e
+      WHERE json_extract(e.value,'$.code')='unknown_sku' AND json_extract(e.value,'$.message')=?)`,[issue,issue]);
+    await saveControl(db,chainCatalogUpdate,true);
+  }
   const last=await readControl(db,"rules");
   const before=last?readJson(last.value):0;
   const records=await all(db,`SELECT id,entity_type,entity_id,action,detail FROM audit
