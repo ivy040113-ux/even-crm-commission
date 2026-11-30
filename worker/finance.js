@@ -61,6 +61,7 @@ function skuRows(overrides) {
 function matchingStaff(staff,name) {
   const alias=seeds.staffAliases[name];
   if (alias) {
+    if (/^\d+$/.test(alias)) return staff.filter(r=>r.staff_id===alias);
     return staff.filter(r=>r.staff_id.toLowerCase()===alias||nameKey(r.name)===alias);
   }
   return staff.filter(r=>nameKey(r.name)===nameKey(name));

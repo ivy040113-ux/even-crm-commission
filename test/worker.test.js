@@ -413,7 +413,7 @@ test("staff presets activate and edits immediately update current views",async()
   }
 });
 
-test("the verified CRM alias activates Eraz A on an already initialized site",async()=>{
+test("verified CRM accounts activate staff rules on an already initialized site",async()=>{
   const savedFetch=globalThis.fetch, baseline=structuredClone(example);
   globalThis.fetch=dummyFetch;
   const DB=sqlite();
@@ -429,11 +429,20 @@ test("the verified CRM alias activates Eraz A on an already initialized site",as
   };
   try {
     example.sales_staff.push({_id:"real-eraz-id",sales_agent:"user417928"},{_id:"other-id",sales_agent:"user4179280"});
+    example.sales_staff.push(
+      {_id:"1856505376513255",sales_agent:"N. Mooij",status:"inactive"},
+      {_id:"1856505376515127",sales_agent:"P. Palak",status:"inactive"},
+      {_id:"other-nathan",sales_agent:"Nathan Mooij"},{_id:"other-palak",sales_agent:"Paweł Palak"},
+    );
     example.order_details.find(r=>r._id==="l-current").sales_consultant={_id:"real-eraz-id"};
     const advance=()=>call("/api/finance/preview/advance",{period:"2026-11"});
     await advance();
     const meta=await call("/api/finance/meta");
-    assert.deepEqual(meta.staff,[{staff_id:"real-eraz-id",name:"Eraz A"}]);
+    assert.deepEqual(meta.staff,[
+      {staff_id:"real-eraz-id",name:"Eraz A"},
+      {staff_id:"1856505376513255",name:"Nathan Mooij"},
+      {staff_id:"1856505376515127",name:"Paweł Palak"},
+    ]);
     const order=await call("/api/finance/orders/current?invoices=0");
     assert.deepEqual(order.commissions.map(c=>[c.staff_name,c.rate,c.signing_fee,c.settlement_currency]),[["Eraz A",.05,0,"USD"]]);
     const rules=await call("/api/finance/rules/staff");
@@ -441,6 +450,11 @@ test("the verified CRM alias activates Eraz A on an already initialized site",as
     assert.equal(eraz.starter_rate,.05);
     assert.equal(eraz.crm_staff_name,"user417928");
     assert.equal(eraz.configured,true);
+    for (const id of ["1856505376513255","1856505376515127"]) {
+      const rule=rules.items.find(r=>r.staff_id===id);
+      assert.deepEqual([rule.configured,rule.starter_rate,rule.reorder_rate,rule.signing_fee,rule.settlement_currency],
+        [true,.08,.08,150,"EUR"]);
+    }
     await advance();
     assert.equal((await call("/api/finance/meta")).revision,meta.revision);
   } finally {
