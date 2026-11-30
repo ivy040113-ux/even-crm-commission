@@ -113,6 +113,30 @@ export default {
         return json(Object.fromEntries(results.map((r,i)=>[objects[i],r.status==="fulfilled"?r.value.map(f=>
           Object.fromEntries(Object.entries(f).filter(([key])=>/name|label|type|option/i.test(key)))):{error:r.reason.message}])));
       }
+      if (url.searchParams.get("check")==="kit-samples") {
+        const crm=makeCRM(env,{fresh:true});
+        try {
+          const periods=["2026-11","2025-12"];
+          const sample=(await Promise.all(periods.map(period=>all(env.DB,`SELECT order_id
+            FROM preview_order WHERE period=? AND kind='first' ORDER BY paid_at DESC,order_id LIMIT 12`,period)))).flat();
+          const ids=sample.map(r=>r.order_id);
+          const [heads,lines]=await Promise.all([
+            crm.related("order","_id",ids,{lookup:false,select:["_id","customer_type","tags"]}),
+            crm.related("order_details","order",ids,{select:["_id","order","lineitem_sku","lineitem_quantity","kit_quantity","real_quantity","lineitem_title","lineitem_properties"]}),
+          ]);
+          const keyword=/starter|display|kit|first.?order|wholesale|\bb2b\b|\bop\b|\bce\b|首包|门店|套装/i;
+          return json({samples:heads.map((h,i)=>({sample:i+1,channel:h.customer_type??null,
+            tags:String(h.tags??"").split(/[,;\n]/).map(s=>s.trim()).filter(s=>s.length<=48&&keyword.test(s)).slice(0,6),
+            lines:lines.filter(l=>String(l.order?._id??l.order)===String(h._id)).map(l=>({
+              sku:l.lineitem_sku,qty:l.lineitem_quantity,kit:l.kit_quantity??null,real:l.real_quantity??null,
+              title:keyword.test(l.lineitem_title??"")?String(l.lineitem_title).slice(0,90):undefined,
+              propertyKeys:String(l.lineitem_properties??"").match(/"(?:name|key)"\s*:\s*"[^"]{1,60}"/g)?.slice(0,8),
+            })),
+          }))});
+        } catch (error) {
+          return json({error:error instanceof AppError?error.message:"无法核对 CRM 套装样本"},502);
+        }
+      }
       if (url.searchParams.get("check")!=="staff") return readiness(env);
       try {
         return json({ready:true,staff:await presetCoverage(makeCRM(env,{fresh:true}),env.DB)});
