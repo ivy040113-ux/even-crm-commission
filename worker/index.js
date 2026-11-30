@@ -106,6 +106,13 @@ export default {
     const url=new URL(request.url);
     const {pathname:path}=url;
     if (request.method==="GET"&&path==="/healthz") {
+      if (url.searchParams.get("check")==="kit-schema") {
+        const crm=makeCRM(env,{fresh:true});
+        const objects=["order","order_details","customer"];
+        const results=await Promise.allSettled(objects.map(name=>crm.meta(name)));
+        return json(Object.fromEntries(results.map((r,i)=>[objects[i],r.status==="fulfilled"?r.value.map(f=>
+          Object.fromEntries(Object.entries(f).filter(([key])=>/name|label|type|option/i.test(key)))):{error:r.reason.message}])));
+      }
       if (url.searchParams.get("check")!=="staff") return readiness(env);
       try {
         return json({ready:true,staff:await presetCoverage(makeCRM(env,{fresh:true}),env.DB)});
