@@ -6,7 +6,7 @@ import { all, configuredPeople, fxRows, getOrder, getOrders, one, orderInvoices,
 import { batchDetail, listAdjustments, manualAdjustment } from "./settlements.js";
 import { advance, listExceptions, overviewPreview, previewDetails, settlementPreview } from "./preview.js";
 import { exportPeriod } from "./excel.js";
-import { ciFulfillmentProbe, ciItemProbe, ciSourceProbe } from "./ci-source-probe.js";
+import { listAccruals } from "./accruals.js";
 
 const json = (body,status=200)=>Response.json(body,{status,headers:{"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}});
 const staticFiles={
@@ -47,6 +47,10 @@ async function get(crm,db,url,env) {
     return {current,periods:Array.from({length:24},(_,i)=>relativeMonth(current,-i)),staff,revision};
   }
   if (path==="/api/finance/overview") return overviewPreview(db,monthCheck(period));
+  if (path==="/api/finance/accruals") {
+    if (!q.has("period")) q.set("period",period);
+    return listAccruals(crm,db,q);
+  }
   if (path==="/api/finance/settlements") {
     if (!q.has("period")) q.set("period",period);
     return settlementPreview(db,q);
@@ -103,17 +107,15 @@ export default {
     const url=new URL(request.url);
     const {pathname:path}=url;
     if (request.method==="GET"&&path==="/healthz") {
-      if (url.searchParams.get("check")==="ci-items") {
-        try { return json(await ciItemProbe(makeCRM(env,{fresh:true}),env.DB)); }
-        catch (error) { return json({error:error instanceof AppError?error.message:"无法核对 CI 商品金额"},502); }
-      }
-      if (url.searchParams.get("check")==="ci-fulfillment") {
-        try { return json(await ciFulfillmentProbe(makeCRM(env,{fresh:true}))); }
-        catch (error) { return json({error:error instanceof AppError?error.message:"无法核对发货表"},502); }
-      }
-      if (url.searchParams.get("check")==="ci-source") {
-        try { return json(await ciSourceProbe(makeCRM(env,{fresh:true}),env.DB)); }
-        catch (error) { return json({error:error instanceof AppError?error.message:"无法核对 CI 数据结构"},502); }
+      if (url.searchParams.get("check")==="accrual-proof") {
+        try {
+          const result=await listAccruals(makeCRM(env,{fresh:true}),env.DB,new URLSearchParams({period:currentMonth()}));
+          return json({ready:true,period:result.period,total:result.total,pages:result.pages,rows:result.items.length,
+            linked:result.items.filter(row=>row.store_name&&row.staff_name).length,
+            computed:result.items.filter(row=>row.commission!==null).length,
+            shipmentDates:result.items.filter(row=>row.shipped_at).length,
+            issues:[...new Set(result.items.flatMap(row=>row.issues))]});
+        } catch (error) { return json({ready:false,error:error instanceof AppError?error.message:"CI 计提核对失败"},502); }
       }
       if (url.searchParams.get("check")!=="staff") return readiness(env);
       try {

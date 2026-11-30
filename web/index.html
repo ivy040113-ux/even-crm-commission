@@ -15,6 +15,7 @@
     <nav class="nav">
       <button class="nav-item active" data-tab="dashboard">总览</button>
       <button class="nav-item" data-tab="settlements">月度结算</button>
+      <button class="nav-item" data-tab="accruals">发货计提</button>
       <button class="nav-item" data-tab="orders">订单佣金</button>
       <button class="nav-item" data-tab="exceptions">异常中心</button>
       <button class="nav-item" data-tab="rules">人员管理</button>
@@ -51,6 +52,21 @@
         </div>
         <p id="settlementFreshness" class="card-sub" aria-live="polite" hidden></p>
         <div class="table-wrap"><table id="settlementsTable"></table></div>
+      </div>
+    </section>
+
+    <section class="tab-panel" data-panel="accruals">
+      <div class="card">
+        <div class="toolbar">
+          <select id="accrualStaff" class="input" aria-label="销售"><option value="">全部销售</option></select>
+          <span id="accrualCount" class="muted toolbar-note" aria-live="polite"></span>
+        </div>
+        <div class="table-wrap"><table id="accrualsTable"></table></div>
+        <div class="pager">
+          <button class="btn btn-mini" data-action="accruals-prev" disabled>上一页</button>
+          <span id="accrualPage"></span>
+          <button class="btn btn-mini" data-action="accruals-next" disabled>下一页</button>
+        </div>
       </div>
     </section>
 

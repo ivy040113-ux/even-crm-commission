@@ -70,10 +70,15 @@ async function dummyFetch(url,options) {
       return Response.json({code:"k_ec_000015"});
     }
     const checks=body.filter.conditions.map(c=> {
-      const key=JSON.parse(c.left.settings).fieldPath[0].fieldApiName;
+      const path=JSON.parse(c.left.settings).fieldPath;
+      const key=path[0].fieldApiName;
       const right=readValue(JSON.parse(c.right.settings).data);
       return row=>{
         let left=readValue(row[key]);
+        if (path.length>1) {
+          assert.equal(path[1].objectApiName,"customer");
+          left=readValue(example.customer.find(store=>store._id===left)?.[path[1].fieldApiName]);
+        }
         if (c.operator==="equals") return left===right;
         if (c.operator==="hasAnyOf") {
           assert.ok(Array.isArray(right)&&right.every(value=>value&&typeof value._id==="string"));
@@ -645,5 +650,69 @@ test("starter kit checks apply to OP first orders and hold only unresolved kit d
     Object.assign(example,baseline);
     Date.now=previousNow;
     globalThis.fetch=previousFetch;
+  }
+});
+
+test("CI accrual uses shipped amounts and takes sales from the CI store",async()=>{
+  const originalFetch=globalThis.fetch, baseline=structuredClone(example);
+  globalThis.fetch=dummyFetch;
+  const DB=sqlite(), env={DB,CRM_CLIENT_ID:"only-test-id",CRM_CLIENT_SECRET:"only-test-secret",CRM_NAMESPACE:"ci_accrual_test"};
+  const call=async(path,body)=>{
+    const response=await worker.fetch(new Request("https://unit.invalid"+path,{
+      method:body?"POST":"GET",body:body?JSON.stringify(body):undefined,headers:{"oai-authenticated-user-id":"owner"},
+    }),env);
+    const data=await response.json();
+    assert.equal(response.status,200,JSON.stringify(data));
+    return data;
+  };
+  try {
+    example.sales_staff.push({_id:"owner",sales_agent:"门店销售"},{_id:"unconfigured",sales_agent:"未配置销售"});
+    example.customer.push({_id:"ci-store",client_name:"发货门店",sales_consultant:{_id:"owner"}},
+      {_id:"hidden-store",client_name:"其他门店",sales_consultant:{_id:"unconfigured"}});
+    example.order.find(row=>row._id==="first").customer_type="option_d714f6578e5";
+    example.order_details.push({_id:"case-item",order:{_id:"first"},lineitem_sku:"S200C1XXAH",lineitem_quantity:1,lineitem_title:"眼镜盒"});
+    example.commercial_invoice=[];
+    example.commercial_invoice_item=[];
+    example.order_fulfillment_line=[];
+    function sell(id,orderId,month,store,lines,opts={}) {
+      example.commercial_invoice.push({_id:id,ci_no:id,order:{_id:orderId},customer:{_id:store},
+        invoice_date:ms(month,3),type:"order",currency:"EUR",status:"option_a6e504448bc",
+        subtotal_amount:lines.reduce((n,x)=>n+x[1],0),...opts});
+      for (const [orderDetail,amount] of lines) {
+        const key=id+"-"+orderDetail;
+        example.order_fulfillment_line.push({_id:key,fulfilled_at:ms(month,2),fulfilled_quantity:1,commercial_invoice:{_id:id}});
+        example.commercial_invoice_item.push({_id:"row-"+key,commercial_invoice:{_id:id},order_detail:{_id:orderDetail},
+          fulfillment_line:{_id:key},quantity:1,amount,unit_price:amount+10,discount:10});
+      }
+    }
+    sell("first-october","first",10,"ci-store",[["l-first",60],["case-item",10]]);
+    sell("first-november","first",11,"ci-store",[["l-first",80]]);
+    sell("reorder","current",11,"ci-store",[["l-current",100]]);
+    sell("unconfigured-ci","current",11,"hidden-store",[["l-current",20]]);
+    sell("cancelled-ci","current",11,"ci-store",[["l-current",20]],{status:"option_22aeac6ec92"});
+    sell("after-sale-ci","current",11,"ci-store",[["l-current",20]],{type:"after_sales"});
+    await call("/api/finance/rules/staff",{staff_id:"owner",starter_rate:.08,reorder_rate:.1,signing_fee:150,
+      signing_fee_currency:"EUR",settlement_currency:"EUR"});
+    const route="/api/finance/accruals?period=";
+    const {items:[first]}=await call(route+"2026-10");
+    assert.deepEqual([first.store_name,first.staff_name,first.base,first.commission,first.signing_fee],
+      ["发货门店","门店销售",60,4.8,150]);
+    assert.equal(first.shipped_at,ms(10,2));
+    assert.equal(first.lines[1].included,false);
+    const november=await call(route+"2026-11");
+    assert.equal(november.total,3);
+    const next=november.items.find(x=>x.ci_id==="first-november");
+    assert.deepEqual([next.base,next.commission,next.signing_fee],[80,6.4,0]);
+    const reorder=november.items.find(x=>x.ci_id==="reorder");
+    assert.deepEqual([reorder.staff_id,reorder.commission,reorder.order_kind,reorder.rate],["owner",10,"reorder",.1]);
+    assert.equal(november.items.find(x=>x.ci_id==="cancelled-ci").commission,null);
+    assert.equal((await call(route+"2026-11&staff_id=unconfigured")).total,0);
+    assert.equal((await call("/api/finance/settlements?period=2026-11")).total,0);
+    assert.equal(DB.prepare("SELECT count(*) AS n FROM order_commission_rule WHERE staff_id='owner'").bind().first().n,2);
+  } finally {
+    Object.assign(example,baseline);
+    delete example.commercial_invoice_item;
+    delete example.order_fulfillment_line;
+    globalThis.fetch=originalFetch;
   }
 });

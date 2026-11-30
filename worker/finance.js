@@ -242,7 +242,7 @@ export async function rules(crm,db) {
     prefixes:skus.filter(r=>r.match_type==="prefix").sort((a,b)=>b.sku_key.length-a.sku_key.length)};
 }
 
-function classify(sku, r) {
+export function classify(sku, r) {
   return r.exact.get(sku)||r.prefixes.find(item=>sku.startsWith(item.sku_key.replace(/^prefix:/,"")))||null;
 }
 
@@ -402,7 +402,7 @@ export function calculate(order, lines, firstId, r, reviews=new Map(), refunds=[
   });
 }
 
-async function firstOrdersForPreview(crm,db,ids) {
+export async function firstOrdersForPreview(crm,db,ids) {
   if (!ids.length) return [];
   const checked=Date.now();
   const known=new Map((await all(db,`SELECT customer.id,customer.first_id FROM preview_customer customer

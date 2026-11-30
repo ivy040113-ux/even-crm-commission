@@ -52,12 +52,13 @@ const EXCEPTION_GROUPS = {order:"订单与商品",rules:"人员与结算规则",
 const TITLES = {
   dashboard:"总览",
   settlements:"月度结算",
+  accruals:"发货计提",
   orders:"订单佣金",
   exceptions:"异常中心",
   rules:"人员管理"
 };
 const state = {tab:"dashboard", period:null, meta:{staff:[],periods:[]},
-  orderPage:1, orderPages:0, orderFilters:{}, exceptionPage:1, exceptionSize:30, trendCurrency:"USD"};
+  orderPage:1, orderPages:0, orderFilters:{}, accrualPage:1, accrualPages:0, exceptionPage:1, exceptionSize:30, trendCurrency:"USD"};
 const staffChannel=typeof BroadcastChannel==="function"?new BroadcastChannel("commission-staff"):null;
 
 function kindTag(kind, orderType) {
@@ -105,7 +106,7 @@ async function loadMeta() {
   const valid = (m.periods || []).filter(p => p <= current);
   state.period = state.period || m.current || valid[0] || current;
   $("#globalPeriod").value = state.period;
-  ["#settlementStaff", "#orderStaff"].forEach(id => {
+  ["#settlementStaff", "#orderStaff", "#accrualStaff"].forEach(id => {
     const selected=$(id).value;
     $(id).innerHTML = '<option value="">全部销售</option>' + staffOptions(selected);
   });
@@ -125,7 +126,7 @@ async function activate(tab) {
   });
   $$(".tab-panel").forEach(p => p.classList.toggle("active", p.dataset.panel === tab));
   $("#pageTitle").textContent = TITLES[tab];
-  $("#periodLabel").textContent = tab==="orders" ? "下单月" : "结算月";
+  $("#periodLabel").textContent = tab==="orders" ? "下单月" : tab==="accruals" ? "CI 月" : "结算月";
   $("#periodPicker").classList.toggle("hidden", tab==="rules");
   history.replaceState(null, "", `#${tab}`);
   await guard(loadCurrent);
@@ -134,6 +135,7 @@ async function activate(tab) {
 async function loadCurrent() {
   if (state.tab === "dashboard") return loadDashboard();
   if (state.tab === "settlements") return loadSettlements();
+  if (state.tab === "accruals") return loadAccruals();
   if (state.tab === "orders") return loadOrders();
   if (state.tab === "exceptions") return loadExceptions();
   if (state.tab === "rules") {
@@ -240,6 +242,43 @@ async function loadSettlements() {
   setStatus("#settlementFreshness", freshness(d.preview,d.source_error));
   $("#exportMonthly").disabled=d.preview.phase!=="ready"||!d.total;
   $("#settlementsTable").innerHTML=`<thead><tr><th>销售</th><th class="num">订单数</th><th class="num">计算佣金</th><th class="num">退款调整</th><th class="num">应付佣金</th><th>明细</th></tr></thead><tbody>${renderSettlementRows(d.items,d.preview.refreshed_at?"暂无匹配记录":"正在计算…")}</tbody>`;
+}
+
+async function loadAccruals() {
+  const period=state.period, requested=state.accrualPage, staff=$("#accrualStaff").value;
+  const headings='<thead><tr><th>CI</th><th>门店</th><th>销售</th><th>发货日期</th><th class="num">计提基数</th><th class="num">商品计提</th><th class="num">签约费</th></tr></thead>';
+  $("#accrualsTable").innerHTML=headings+`<tbody>${emptyRow(7,"正在读取 CI…")}</tbody>`;
+  const data=await api("/api/finance/accruals?"+qs({period,page:requested,staff_id:staff}));
+  if (state.period!==period||state.accrualPage!==requested||$("#accrualStaff").value!==staff) return;
+  state.accrualPage=data.page;
+  state.accrualPages=data.pages;
+  state.accrualRows=data.items;
+  $("#accrualCount").textContent=`共 ${data.total} 张`;
+  $("#accrualPage").textContent=`第 ${data.pages?data.page:0} / ${data.pages} 页`;
+  $('[data-action="accruals-prev"]').disabled=data.page<=1;
+  $('[data-action="accruals-next"]').disabled=data.page>=data.pages;
+  const rows=data.items.map(row=>`<tr><td><button class="btn btn-mini" data-action="open-accrual" data-id="${esc(row.ci_id)}">${esc(row.ci_no||row.ci_id)}</button></td>
+    <td>${esc(row.store_name||"—")}</td><td>${esc(row.staff_name)}</td><td>${dateText(row.shipped_at)}</td>
+    <td class="num">${money(row.base,row.currency)}</td><td class="num strong">${money(row.commission,row.currency)}
+      ${row.issues.length?`<div class="tiny">${esc(row.issues[0])}</div>`:""}</td><td class="num">${row.signing_fee?money(row.signing_fee,row.signing_currency):fmt(row.signing_fee)}</td></tr>`).join("");
+  $("#accrualsTable").innerHTML=headings+`<tbody>${rows||emptyRow(7,"暂无发货计提")}</tbody>`;
+}
+
+function openAccrual(id) {
+  const row=state.accrualRows.find(item=>item.ci_id===id);
+  if (!row) return;
+  const fields=[["订单",esc(row.order_name||"—")],["类型",kindTag(row.order_kind)],["门店",esc(row.store_name||"—")],
+    ["销售",esc(row.staff_name)],["CI 日期",dateText(row.invoice_at)],["费率",row.rate==null?"—":fmt(row.rate*100)+"%"],
+    ["商品计提",money(row.commission,row.currency)],["签约费",row.signing_fee?money(row.signing_fee,row.signing_currency):fmt(row.signing_fee)]];
+  const info=fields.map(([k,v])=>`<div class="info-item"><label>${k}</label><div>${v}</div></div>`).join("");
+  const issues=row.issues.map(issue=>`<span class="tag warn">${esc(issue)}</span>`).join(" ");
+  const lines=row.lines.map(line=>`<tr><td>${esc(line.sku||"—")}<div class="tiny">${esc(line.title||"")}</div></td>
+    <td class="num">${fmt(line.qty,0)}</td><td class="num">${money(line.amount,row.currency)}</td>
+    <td>${dateText(line.shipped_at)}</td><td>${line.included?"是":"否"}</td></tr>`).join("");
+  openDrawer(row.ci_no||row.ci_id,`<div class="drawer-section info-grid">${info}</div>
+    ${issues?`<div class="drawer-section">${issues}</div>`:""}
+    <div class="drawer-section table-wrap"><table><thead><tr><th>SKU / 商品</th><th class="num">发货数量</th>
+      <th class="num">折后金额</th><th>发货日期</th><th>计提</th></tr></thead><tbody>${lines||emptyRow(5)}</tbody></table></div>`);
 }
 
 async function exportMonthly() {
@@ -591,6 +630,9 @@ document.addEventListener("click", event => {
   if (action === "close-drawer") return closeDrawer();
   guard(async()=>{
     if (action === "open-preview-orders") return openLiveOrders(el);
+    if (action === "open-accrual") return openAccrual(el.dataset.id);
+    if (action === "accruals-prev") {if(state.accrualPage>1) state.accrualPage--; return loadAccruals();}
+    if (action === "accruals-next") {if(state.accrualPage<state.accrualPages) state.accrualPage++; return loadAccruals();}
     if (action === "export-period") return exportMonthly();
     if (action === "open-batch") return openBatch(el.dataset.id);
     if (action === "load-orders") return applyOrderFilters();
@@ -622,6 +664,7 @@ $("#globalPeriod").addEventListener("change",()=>guard(async()=>{
   if (!input.value) {input.value=state.period;return;}
   state.period=input.value;
   state.orderPage=1;
+  state.accrualPage=1;
   state.exceptionPage=1;
   await loadCurrent();
   requestPreview();
@@ -640,6 +683,7 @@ $("#exceptionSearch").addEventListener("keydown",e=>{if(e.key==="Enter"){state.e
   $("#globalPeriod").value = state.period;
   void guard(loadMeta);
   $("#settlementStaff").addEventListener("change",()=>guard(loadSettlements));
+  $("#accrualStaff").addEventListener("change",()=>guard(()=>{state.accrualPage=1;return loadAccruals();}));
   $("#trendCurrency").addEventListener("change",event=>{state.trendCurrency=event.target.value;renderTrend();});
   $("#exceptionType").addEventListener("change",()=>guard(async()=>{state.exceptionPage=1;await loadExceptions();requestPreview();}));
   document.addEventListener("visibilitychange",()=>{if (!document.hidden) requestPreview();});
