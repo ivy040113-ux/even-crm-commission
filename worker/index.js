@@ -107,16 +107,6 @@ export default {
     const url=new URL(request.url);
     const {pathname:path}=url;
     if (request.method==="GET"&&path==="/healthz") {
-      if (url.searchParams.get("check")==="accrual-proof") {
-        try {
-          const result=await listAccruals(makeCRM(env,{fresh:true}),env.DB,new URLSearchParams({period:currentMonth()}));
-          return json({ready:true,period:result.period,total:result.total,pages:result.pages,rows:result.items.length,
-            linked:result.items.filter(row=>row.store_name&&row.staff_name).length,
-            computed:result.items.filter(row=>row.commission!==null).length,
-            shipmentDates:result.items.filter(row=>row.shipped_at).length,
-            issues:[...new Set(result.items.flatMap(row=>row.issues))]});
-        } catch (error) { return json({ready:false,error:error instanceof AppError?error.message:"CI 计提核对失败"},502); }
-      }
       if (url.searchParams.get("check")!=="staff") return readiness(env);
       try {
         return json({ready:true,staff:await presetCoverage(makeCRM(env,{fresh:true}),env.DB)});

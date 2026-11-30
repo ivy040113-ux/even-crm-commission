@@ -1,4 +1,4 @@
-import { chinaDate, condition, dateMs, monthCheck, monthFilter, number, reference } from "./crm.js";
+import { AppError, condition, dateMs, monthCheck, monthFilter, number, reference } from "./crm.js";
 import { all, classify, firstOrdersForPreview, isExcluded, readJson, round, ruleAtOrderDate, rules, saveOrderRuleSnapshots } from "./finance.js";
 import { checkStarterKit, starterKitReviewApproved } from "./starter-kit.js";
 
@@ -57,7 +57,8 @@ export async function listAccruals(crm,db,q) {
   const fetchPage=page=>crm.query("commercial_invoice",{select:headers,orderBy:ordering,conditions,expression,
     count:true,size,offset:(page-1)*size});
   let {items:cis,total}=await fetchPage(requested);
-  total=total??((requested-1)*size+cis.length);
+  total=number(total);
+  if (total===null) throw new AppError("CRM 暂未返回 CI 总数，请稍后刷新",502);
   const pages=Math.ceil(total/size),page=Math.max(1,Math.min(requested,pages));
   if (pages&&page!==requested) ({items:cis}=await fetchPage(page));
   if (!cis.length) return {items:[],page,pages,size,total,period};
