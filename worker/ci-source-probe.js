@@ -1,4 +1,4 @@
-import { dateMs, mapLimited, reference, references } from "./crm.js";
+import { chinaDate, dateMs, mapLimited, monthFilter, number, reference, references } from "./crm.js";
 import { configuredPeople } from "./finance.js";
 
 const core=["_id","ci_no","_createdAt","_updatedAt","order","lookup_e44665bb2bb","customer","invoice_date","currency",
@@ -71,4 +71,66 @@ export async function ciSourceProbe(crm,db) {
     sampleAfterfulfil:sampled.reduce((out,row)=>{
       const kind=String(readOrders.get(reference(row.order)).fulfil_lment_status??"unset");out[kind]=(out[kind]||0)+1;return out;
     },{})}};
+}
+
+export async function ciFulfillmentProbe(crm) {
+  const candidates=["order_logistics","order_fulfillment","order_fulfillment_details","commercial_invoice_details",
+    "commercial_invoice_item","ci_details","shipment","shipment_details","shipment_items",
+    "package_c528e4__c__object_aadjkeb4smwls","package_c528e4__c__object_aadjkipad26ko"];
+  const recent={orderBy:[{field:"_createdAt",direction:"desc"}]};
+  const select=[...core,"shopify_fulfillment_id","type","pdf_attachment","pdf_url"];
+  const [list,meta,sampled,monthQuery]=await Promise.all([
+    attempt(()=>crm.objectList()),
+    mapLimited(candidates,3,async key=>[key,await attempt(()=>crm.meta(key),{})]),
+    attempt(async()=> (await crm.query("commercial_invoice",{select,size:100,...recent})).items,[]),
+    attempt(async()=>await crm.query("commercial_invoice",{select:["_id"],size:1,count:true,
+      conditions:monthFilter("invoice_date","2026-11","commercial_invoice")})),
+  ]);
+  const known=Object.fromEntries(meta.filter(([,r])=>r.data.fields?.length).map(([name,r])=>[name,r.data.fields.map(field)]));
+  const knownNames=Object.keys(known);
+  const orders=[...new Set(sampled.data.map(x=>reference(x.order)).filter(Boolean))].slice(0,16);
+  const useful=/order|invoic|logist|fulfil|ship|detail|lineitem|sku|items|quant|门店|发货|出库|商品|明细|sku/i;
+  const sampleOps=await mapLimited(knownNames,2,async key=>{
+    const usefulFields=known[key].filter(f=>useful.test([f.key,f.label,f.type].join(" "))&&!/address|email|phone|pdf|tracking|number_code|waybill/i.test(f.key));
+    const orderField=usefulFields.find(f=>f.type==="lookup"&&f.links.objectAPIName==="order");
+    const ciField=usefulFields.find(f=>f.type==="lookup"&&f.links.objectAPIName==="commercial_invoice");
+    const sample=await attempt(()=>orderField?crm.related(key,orderField.key,orders,{select:["_id",...usefulFields.map(f=>f.key)]}):
+      ciField?crm.related(key,ciField.key,sampled.data.slice(0,16).map(r=>reference(r._id)),{select:["_id",...usefulFields.map(f=>f.key)]}):
+      crm.query(key,{select:["_id",...usefulFields.map(f=>f.key)],size:12}).then(x=>x.items),[]);
+    const fId=usefulFields.find(f=>/fulfil.*id|fulfillment ID/i.test(f.key+" "+f.label));
+    const ciIds=new Set(sampled.data.map(r=>String(r.shopify_fulfillment_id??"")).filter(Boolean));
+    return [key,{fields:usefulFields,error:sample.error,samples:sample.data.length,
+      fulfilmentIdMatched:fId?sample.data.filter(r=>ciIds.has(String(r[fId.key]??""))).length:null,
+      populated:usefulFields.map(f=>[f.key,sample.data.filter(row=>row[f.key]!=null&&row[f.key]!=="").length])}];
+  });
+  const rawList=list.data?.data;
+  const entries=Array.isArray(rawList)?rawList:Object.values(rawList||{}).find(Array.isArray)||[];
+  const found=entries.flatMap(r=>{
+    if (!r||typeof r!=="object") return [];
+    const api=r.apiName||r.api_name||r.objectAPIName||r.apiAlias;
+    const text=label(r);
+    return api&&useful.test(String(api)+" "+text)?[[api,text]]:[];
+  });
+  const normal=sampled.data.filter(ci=>ci.type==="order"||!ci.type&&!reference(ci.lookup_e44665bb2bb));
+  const grouped=new Map();
+  for (const ci of normal) {
+    const id=reference(ci.order);
+    if (id) grouped.set(id,[...(grouped.get(id)||[]),ci]);
+  }
+  const multi=[...grouped.values()].filter(rows=>rows.length>1);
+  const formulaMatches=normal.filter(ci=>{
+    const total=number(ci.total_amount), subtotal=number(ci.subtotal_amount);
+    return total!==null&&subtotal!==null&&Math.abs(total-subtotal-(number(ci.shipping_amount)||0)
+      -(number(ci.tax_amount)||0)+(number(ci.discount_amount)||0))<.02;
+  }).length;
+  const pdfHosts=[...new Set(normal.flatMap(ci=>{
+    try { return [new URL(ci.pdf_url).hostname]; } catch { return []; }
+  }))].slice(0,8);
+  return {objects:{code:list.data?.code,keys:Object.keys(rawList||{}).slice(0,15),count:entries.length,found:found.slice(0,70)},
+    shipments:Object.fromEntries(sampleOps),absent:candidates.filter(key=>!knownNames.includes(key)),
+    coverage:{sample:sampled.data.length,error:sampled.error,normal:normal.length,orderCISplit:multi.length,
+      splitInDifferentMonths:multi.filter(group=>new Set(group.map(ci=>dateMs(ci.invoice_date)).filter(Boolean)
+        .map(at=>chinaDate(at).slice(0,7))).size>1).length,
+      fulfillmentIds:normal.filter(ci=>ci.shopify_fulfillment_id).length,pdfAttachments:normal.filter(ci=>references(ci.pdf_attachment).length||Array.isArray(ci.pdf_attachment)&&ci.pdf_attachment.length).length,
+      pdfUrls:normal.filter(ci=>ci.pdf_url).length,pdfHosts,formulaMatches,novInvoiceCount:monthQuery.data?.total,monthError:monthQuery.error}};
 }

@@ -148,6 +148,11 @@ export function makeCRM(env, {fresh = false} = {}) {
         {Authorization:await token(env)});
       return result.data??{};
     },
+    async objectList() {
+      const result=await fetchJson(`${base}/api/data/v1/namespaces/${namespace}/meta/objects`,
+        {Authorization:await token(env)});
+      return {code:result.code,data:result.data};
+    },
     async query(object, options = {}) {
       const { select=fields[object], conditions=[], expression=conditions.map((_,i)=>i+1).join(" AND "), orderBy=[],
         offset=0, size=pageSize, count=false } = options;
