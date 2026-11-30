@@ -1,0 +1,19 @@
+#!/bin/sh
+
+branch=$(git symbolic-ref --quiet --short HEAD) || exit 0
+case "$branch" in
+  main|sites) ;;
+  *) exit 0 ;;
+esac
+
+target=https://github.com/ivy040113-ux/even-crm-commission.git
+remote=$(git remote get-url --push --all github 2>/dev/null) || remote=""
+if [ "$remote" != "$target" ]; then
+  printf '%s\n' "GitHub 同步目标有变，请运行 sh scripts/setup-github-sync.sh 核对。" >&2
+  exit 1
+fi
+
+if ! git push github "refs/heads/$branch:refs/heads/sites"; then
+  printf '%s\n' "本地提交已保存，GitHub 同步失败。解决上方报错后，运行 git push github HEAD:refs/heads/sites 重试。" >&2
+  exit 1
+fi

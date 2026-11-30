@@ -29,3 +29,9 @@ npm test
 构建结果在 `dist/`，Worker 入口为 `dist/server/index.js`。D1 初始迁移在 `drizzle/`。Sites 保证访问权限，应用接口另要求 Sites 提供的登录身份。
 
 在 Sites 运行时密钥中配置 `CRM_CLIENT_ID` 和 `CRM_CLIENT_SECRET`。CRM 对象命名空间可通过 `CRM_NAMESPACE` 配置。仓库、浏览器和产物中只保留变量名。
+
+## 同步到 GitHub
+
+私有仓库的 `sites` 分支保存此版本的前后端源码、数据库迁移和测试。现有 `main` 分支保存早期 Python 版。
+
+新 checkout 登录 GitHub 后运行一次 `sh scripts/setup-github-sync.sh`。之后在本地 `main` 或 `sites` 分支提交代码时，Git 会自动推送到 GitHub 的 `sites` 分支。Sites 发布和运行数据由站点独立管理。
