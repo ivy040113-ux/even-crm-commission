@@ -6,6 +6,7 @@ import { all, configuredPeople, fxRows, getOrder, getOrders, one, orderInvoices,
 import { batchDetail, listAdjustments, manualAdjustment } from "./settlements.js";
 import { advance, listExceptions, overviewPreview, previewDetails, settlementPreview } from "./preview.js";
 import { exportPeriod } from "./excel.js";
+import { invoiceCoverage } from "./invoice-coverage.js";
 
 const json = (body,status=200)=>Response.json(body,{status,headers:{"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}});
 const staticFiles={
@@ -110,6 +111,17 @@ export default {
       }
     }
     // The owner-only Sites service identity can prepare computed views without financial write access.
+    if (request.method==="POST"&&path==="/invoice-link-check"&&!request.headers.has("Origin")) {
+      try {
+        const {ids}=await request.json();
+        if (!Array.isArray(ids)||ids.length>8||ids.some(id=>typeof id!=="string"||!/^\d{10,22}$/.test(id))) {
+          return json({error:"样本订单无效"},400);
+        }
+        return json(await invoiceCoverage(makeCRM(env,{fresh:true}),env.DB,[...new Set(ids)]));
+      } catch (error) {
+        return json({error:error instanceof AppError?error.message:"无法核对发票关联"},502);
+      }
+    }
     if (request.method==="POST"&&path==="/preview-tick"&&!request.headers.has("Origin")) {
       try {
         const body=await request.json();
