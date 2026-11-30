@@ -1,7 +1,9 @@
 import { AppError, condition, dateMs, monthCheck, monthFilter, reference, chunks, chinaDate } from "./crm.js";
-import { all, audit, exchange, fxRows, hydrate, one, readJson, round, run, statement, visibleAdjustment, visibleBatch } from "./finance.js";
+import { all, audit, exchange, fxRows, hydrate, one, readJson, round, run, STAFF_RULE_POLICY, statement, visibleAdjustment, visibleBatch } from "./finance.js";
 import { KIT_POLICY } from "./starter-kit.js";
 
+const calculationPolicy=KIT_POLICY+":"+STAFF_RULE_POLICY;
+const refreshDraft="佣金计算规则已更新，请重新生成草稿";
 const pickBatch = row=>({...readJson(row.data),batch_id:row.batch_id,period:row.period,staff_id:row.staff_id,
   currency:row.currency,status:row.status,job_id:row.job_id});
 
@@ -43,10 +45,10 @@ export async function batchDetail(db,id) {
 export async function startJob(crm,db,actor,period) {
   monthCheck(period);
   await run(db,`UPDATE job SET status='failed',error=? WHERE period=? AND status IN ('pending','running')
-    AND lease_until<=? AND json_extract(config,'$.kitPolicy') IS NOT ?`,"首包校验规则已更新，请重新生成草稿",period,Date.now(),KIT_POLICY);
+    AND lease_until<=? AND json_extract(config,'$.calculationPolicy') IS NOT ?`,refreshDraft,period,Date.now(),calculationPolicy);
   const current=await one(db,"SELECT * FROM job WHERE period=? AND status IN ('pending','running')",period);
   if (current) {
-    if (readJson(current.config).kitPolicy!==KIT_POLICY) throw new AppError("规则已更新，请稍后重新生成草稿",409);
+    if (readJson(current.config).calculationPolicy!==calculationPolicy) throw new AppError(refreshDraft,409);
     return publicJob(current);
   }
   const [headers,reviews,fx,rev]=await Promise.all([
@@ -60,7 +62,7 @@ export async function startJob(crm,db,actor,period) {
   const ids=[...new Set([...headers.map(x=>reference(x._id)),...reviews.map(x=>x.order_id)].filter(Boolean))];
   const id=crypto.randomUUID();
   await run(db,"INSERT OR IGNORE INTO job(id,period,status,ids,actor,created_at,config) VALUES (?,?,'pending',?,?,?,?)",
-    id,period,JSON.stringify(ids),actor,Date.now(),JSON.stringify({quotes:fx,rev:rev.rev,kitPolicy:KIT_POLICY}));
+    id,period,JSON.stringify(ids),actor,Date.now(),JSON.stringify({quotes:fx,rev:rev.rev,calculationPolicy}));
   const job=await one(db,"SELECT * FROM job WHERE period=? AND status IN ('pending','running')",period);
   if (!job) throw new AppError("月结任务正在更新，请重试",409);
   return publicJob(job);
@@ -182,7 +184,7 @@ export async function stepJob(crm,db,id) {
   if (!job) throw new AppError("月结任务不存在",404);
   if (job.status==="completed") return publicJob(job);
   if (job.status==="failed") throw new AppError(job.error||"请重新生成草稿");
-  if (readJson(job.config).kitPolicy!==KIT_POLICY) throw new AppError("首包校验规则已更新，请重新生成草稿",409);
+  if (readJson(job.config).calculationPolicy!==calculationPolicy) throw new AppError(refreshDraft,409);
   const lease=crypto.randomUUID(), now=Date.now();
   const held=await run(db,`UPDATE job SET lease=?,lease_until=?,status='running' WHERE id=? AND cursor=?
     AND lease_until<? AND status IN ('pending','running')`,lease,now+100000,id,job.cursor,now);
@@ -231,7 +233,7 @@ export async function batchAction(crm,db,actor,id,body) {
   if (target==="confirmed") {
     const job=await one(db,"SELECT config FROM job WHERE id=?",row.job_id);
     const config=readJson(job.config);
-    if (config.kitPolicy!==KIT_POLICY) throw new AppError("首包校验规则已更新，请重新生成草稿",409);
+    if (config.calculationPolicy!==calculationPolicy) throw new AppError(refreshDraft,409);
     const changed=await one(db,`SELECT id FROM audit WHERE action='save' AND id>? LIMIT 1`,config.rev);
     if (changed) throw new AppError("规则或复核已更新，请重新生成草稿");
     const originals=await all(db,"SELECT data FROM job_item WHERE job_id=? AND staff_id=? AND eligible=1",row.job_id,row.staff_id);

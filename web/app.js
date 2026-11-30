@@ -410,7 +410,8 @@ async function openOrder(id) {
     <div class="drawer-section"><h3>佣金计算与资格</h3>${d.commissions.map(c=>{
       const pre=c.pre_refund_commission_usd||0;
       return `<div class="formula"><strong>${esc(c.staff_name)} · ${esc(KIND[c.order_kind]||c.order_kind)} ${esc(c.kit_type||"")}</strong><br>
-        <code>折后计佣净额 ${money(c.net_base_usd,c.currency)} × ${(Number(c.rate||0)*100).toFixed(2)}% = ${money(pre,c.currency)}</code><br>
+        <code>折后计佣净额 ${money(c.net_base_usd,c.currency)} × ${c.rate==null?"—":(c.rate*100).toFixed(2)+"%"} = ${money(pre,c.currency)}</code><br>
+        ${c.commission_rule?`<span class="tiny">适用费率 · ${c.commission_rule.effective_at?dateTime(c.commission_rule.effective_at):"首版"}</span><br>`:""}
         锁定前已扣退款 ${money(c.refund_before_usd,c.currency)} · 当前应计 ${money(c.commission_usd,c.currency)}${c.signing_fee?` · 签约费 ${money(c.signing_fee,c.signing_fee_currency)}`:""}<br>
         ${c.eligible?`<span class="tag ok">${esc(c.paid_month)} 可结算</span>`:`<span class="tag warn">暂不可结算</span>`} ${exceptionTags(c.exceptions)}</div>
         ${reviewBoxes(o.order_id,c.exceptions)}`;}).join("")||'<div class="empty">尚未重算应计佣金</div>'}</div>
@@ -519,9 +520,35 @@ async function loadStaffRules() {
     <td class="num">${(r.starter_rate*100).toFixed(2)}%</td><td class="num">${(r.reorder_rate*100).toFixed(2)}%</td>
     <td class="num">${money(r.signing_fee,r.signing_fee_currency)}</td><td>${esc(r.settlement_currency)}</td>
     <td><span class="tag ${r.configured?"ok":"warn"}">${r.configured?"已生效":"待绑定"}</span></td>
-    <td><button class="btn btn-mini" data-action="edit-staff-rule" data-id="${esc(r.rule_id)}">${r.configured?"编辑":"绑定 CRM"}</button></td></tr>`).join("");
+    <td><div class="row-actions"><button class="btn btn-mini" data-action="edit-staff-rule" data-id="${esc(r.rule_id)}">${r.configured?"编辑":"绑定 CRM"}</button>
+      ${r.configured?`<button class="btn btn-mini" data-action="staff-rule-history" data-id="${esc(r.staff_id)}">变更记录</button>`:""}</div></td></tr>`).join("");
   $("#staffRulesTable").innerHTML=`<thead><tr><th>销售</th><th class="num">首包比例</th><th class="num">Reorder 比例</th>
     <th class="num">签约费</th><th>结算币种</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows||emptyRow(7)}</tbody>`;
+}
+
+async function openStaffRuleHistory(staffId) {
+  const staff=state.staffRules.find(rule=>rule.staff_id===staffId);
+  const {items}=await api("/api/finance/rules/staff/history?"+qs({staff_id:staffId}));
+  const rate=value=>value==null?"—":(value*100).toFixed(2)+"%";
+  const formatFields=rule=>[
+    ["首包比例",rate(rule?.starter_rate)],
+    ["Reorder 比例",rate(rule?.reorder_rate)],
+    ["签约费",money(rule?.signing_fee,rule?.signing_fee_currency)],
+    ["结算币种",esc(rule?.settlement_currency||"—")],
+    ["备注",esc(rule?.note||"—")],
+  ];
+  const rows=items.map(change=>{
+    const before=formatFields(change.before),after=formatFields(change.after);
+    const fields=after.map(([label,value],i)=>[label,before[i][1],value])
+      .filter(([,start,end])=>start!==end);
+    return `<tr><td>${dateTime(change.created_at)}</td><td>${change.actor==="system:staff-presets"?"系统配置":esc(change.actor)}</td>
+      <td>${fields.map(([label])=>`<div>${label}</div>`).join("")||"规则绑定"}</td>
+      <td>${fields.map(([,value])=>`<div>${value}</div>`).join("")||"—"}</td>
+      <td>${fields.map(([,,value])=>`<div>${value}</div>`).join("")||"—"}</td></tr>`;
+  }).join("");
+  openDrawer(`${staff?.staff_name||"销售"} · 变更记录`,`<div class="drawer-section"><div class="table-wrap"><table>
+    <thead><tr><th>时间</th><th>操作人</th><th>字段</th><th>修改前</th><th>修改后</th></tr></thead>
+    <tbody>${rows||emptyRow(5,"暂无变更记录")}</tbody></table></div></div>`);
 }
 
 function openStaffRule(rule) {
@@ -612,6 +639,7 @@ document.addEventListener("click", event => {
     if (action === "exceptions-next") { if(state.exceptionPage*state.exceptionSize<(state.exceptionTotal||0))state.exceptionPage++; return loadExceptions(); }
     if (action === "new-staff-rule") return openStaffRule();
     if (action === "edit-staff-rule") return openStaffRule(state.staffRules.find(r=>String(r.rule_id)===el.dataset.id));
+    if (action === "staff-rule-history") return openStaffRuleHistory(el.dataset.id);
   });
 });
 document.addEventListener("toggle",event=>{

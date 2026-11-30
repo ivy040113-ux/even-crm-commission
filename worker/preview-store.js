@@ -1,5 +1,5 @@
 import { AppError, chinaDate, chunks, condition, dateMs, monthFilter, reference, references, relativeMonth } from "./crm.js";
-import { all, applyStaffCommission, configuredStaff, exchange, fxRows, hydrate, one, orderIndex, readJson, run, statement } from "./finance.js";
+import { all, applyStaffCommission, exchange, fxRows, hydrate, one, orderIndex, readJson, run, saveOrderRuleSnapshots, staffCommissionRules, STAFF_RULE_POLICY, statement } from "./finance.js";
 import { orderScopeFilters } from "./order-scope.js";
 import { KIT_POLICY } from "./starter-kit.js";
 
@@ -27,7 +27,7 @@ export const exceptionGroups = [
 
 export const categories = {
   kit_review:"order",kit_scope_review:"order",unknown_sku:"order",missing_customer:"order",missing_line_amount:"order",discount_missing:"order",
-  missing_currency:"rules",missing_staff:"rules",missing_rate:"rules",missing_fx:"rules",mixed_settlement_currency:"rules",
+  missing_currency:"rules",missing_staff:"rules",missing_rate:"rules",missing_order_date:"rules",missing_fx:"rules",mixed_settlement_currency:"rules",
   missing_paid_at:"payments",refund_unallocated:"refunds",
 };
 
@@ -98,6 +98,13 @@ export async function queueKitPreviews(db) {
 }
 
 export async function checkRules(db) {
+  if (!await readControl(db,STAFF_RULE_POLICY)) {
+    await queuePredicate(db,`WHERE p.period NOT LIKE 'orders%' AND EXISTS(SELECT 1 FROM preview_item x
+      WHERE x.period=p.period AND x.order_id=p.order_id AND (${legacyRefund}))`);
+    await run(db,`UPDATE preview_month SET staff_rev=-1,
+      phase=CASE WHEN phase='ready' THEN 'work' ELSE phase END WHERE period NOT LIKE 'orders%'`);
+    await saveControl(db,STAFF_RULE_POLICY,true);
+  }
   const chainCatalogUpdate="sku_catalog:S200H1XXXX";
   if (!await readControl(db,chainCatalogUpdate)) {
     const issue="未归类 SKU：S200H1XXXX";
@@ -294,7 +301,7 @@ function converted(row,quotes) {
 }
 
 export async function repriceStaff(db,period) {
-  const [rules,fx]=await Promise.all([configuredStaff(db),fxRows(db,period)]);
+  const [rules,fx]=await Promise.all([staffCommissionRules(db),fxRows(db,period)]);
   if (!rules.size) return;
   const quotes=new Map(fx.map(q=>[q.currency,q]));
   const records=await all(db,`SELECT x.data FROM preview_item x WHERE x.period=?
@@ -308,6 +315,7 @@ export async function repriceStaff(db,period) {
     if (JSON.stringify(row)!==data) updated.push(row);
   }
   for (const group of chunks(updated,350)) {
+    await saveOrderRuleSnapshots(db,group);
     await db.batch(chunks(group,25).map(part=>statement(db,`UPDATE preview_item AS i
       SET data=j.value,eligible=json_extract(j.value,'$.eligible')
       FROM json_each(?) j WHERE i.period=? AND i.order_id=json_extract(j.value,'$.order_id')

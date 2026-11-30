@@ -2,7 +2,7 @@ import assets from "site-assets";
 import brandLogo from "../web/even-realities.png";
 import brandIcon from "../web/even-realities-icon.png";
 import { AppError, configured, currentMonth, makeCRM, monthCheck, monthFilter, relativeMonth } from "./crm.js";
-import { all, configuredPeople, fxRows, getOrder, getOrders, one, orderInvoices, presetCoverage, receipts, rules, saveRule, staffRevision } from "./finance.js";
+import { all, configuredPeople, fxRows, getOrder, getOrders, one, orderInvoices, presetCoverage, receipts, rules, saveRule, staffRevision, staffRuleHistory } from "./finance.js";
 import { batchAction, batchDetail, listAdjustments, manualAdjustment, startJob, stepJob } from "./settlements.js";
 import { advance, confirmPreview, listExceptions, overviewPreview, previewDetails, settlementPreview } from "./preview.js";
 import { exportPeriod } from "./excel.js";
@@ -72,6 +72,7 @@ async function get(crm,db,url,env) {
     const data=await rules(crm,db);
     return {items:data.staffRules,directory:data.staff,revision:await staffRevision(db)};
   }
+  if (path==="/api/finance/rules/staff/history") return staffRuleHistory(db,q.get("staff_id"));
   if (path==="/api/sku-rules") return {items:(await rules(crm,db)).skus};
   if (path==="/api/finance/fx") return {items:await fxRows(db,q.get("period"))};
   if (path==="/api/finance/audit") return {items:await all(db,"SELECT * FROM audit ORDER BY id DESC LIMIT 500")};

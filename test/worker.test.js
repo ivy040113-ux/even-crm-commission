@@ -10,6 +10,7 @@ function sqlite() {
   db.exec(readFileSync("drizzle/0000_commission.sql","utf8"));
   db.exec(readFileSync("drizzle/0001_live_previews.sql","utf8"));
   db.exec(readFileSync("drizzle/0002_staff_visibility.sql","utf8"));
+  db.exec(readFileSync("drizzle/0003_order_commission_rule.sql","utf8"));
   return {
     prepare(sql) {
       const query=db.prepare(sql);
@@ -293,6 +294,7 @@ test("automatic preview produces independent history, scoped issues, and immutab
     assert.equal((await call(batch)).batch.payable_amount,8.2);
     assert.equal(DB.prepare("SELECT count(*) AS n FROM batch WHERE period='2026-10'").bind().first().n,0);
     await call(batch+"/action",{action:"lock"});
+    await call("/api/finance/rules/staff",{...staff("s"),reorder_rate:.2});
     example.order_details.find(x=>x._id==="l-line").lineitem_price_fcy=70;
     example.order_details.find(x=>x._id==="l-line")._updatedAt=now+150;
     now+=62000;
@@ -302,6 +304,7 @@ test("automatic preview produces independent history, scoped issues, and immutab
     assert.equal(saved.batch.payable_amount,8.2);
     assert.equal(saved.batch.status,"locked");
     assert.equal(saved.lines[0].amount,8.2);
+    assert.equal(saved.lines[0].commission_rule.reorder_rate,.1);
   } finally {
     Object.assign(example,baseline);
     Date.now=realNow;
@@ -309,9 +312,10 @@ test("automatic preview produces independent history, scoped issues, and immutab
   }
 });
 
-test("staff presets activate and edits immediately update current views",async()=>{
+test("staff edits keep old orders on their original rules and record the change",async()=>{
   const savedFetch=globalThis.fetch, realNow=Date.now, baseline=structuredClone(example);
-  Date.now=()=>ms(11,27);
+  let now=ms(11,27);
+  Date.now=()=>now;
   globalThis.fetch=dummyFetch;
   const env={DB:sqlite(),CRM_CLIENT_ID:"only-test-id",CRM_CLIENT_SECRET:"only-test-secret",CRM_NAMESPACE:"visibility_test"};
   const req=(path,body)=>worker.fetch(new Request("https://unit.invalid"+path,{method:body?"POST":"GET",body:body?JSON.stringify(body):undefined,
@@ -392,15 +396,34 @@ test("staff presets activate and edits immediately update current views",async()
     const [{rev:beforeRev}]=env.DB.prepare("SELECT max(id) AS rev FROM audit").bind().all().results;
     const edited=await call(path,staff("seed",.3));
     assert.ok(edited.revision>beforeRev);
+    assert.equal((await call(path)).items.find(r=>r.staff_id==="seed").reorder_rate,.3);
     assert.equal((await call(orders+"&staff_id=seed")).total,4);
-    assert.equal((await call("/api/finance/orders/case-01?invoices=0")).commissions.find(c=>c.staff_id==="seed").rate,.3);
-    assert.equal((await call("/api/finance/orders/case-14?invoices=0")).commissions[0].rate,.3);
+    assert.equal((await call("/api/finance/orders/case-01?invoices=0")).commissions.find(c=>c.staff_id==="seed").rate,.2);
+    assert.equal((await call("/api/finance/orders/case-14?invoices=0")).commissions[0].rate,.2);
     await drive({});
     const afterEdit=(await call("/api/finance/settlements?period=2026-11")).items.find(r=>r.staff_id==="seed").payable_amount;
     assert.equal(beforeEdit,63);
-    assert.equal(afterEdit,94.5);
+    assert.equal(afterEdit,63);
     assert.equal((await call(path,staff("seed",.3))).revision,edited.revision);
     assert.equal((await call(path)).items.filter(r=>r.staff_id==="seed").length,1);
+    const history=await call(path+"/history?staff_id=seed");
+    assert.deepEqual(history.items.map(x=>[x.before?.reorder_rate??null,x.after.reorder_rate,x.actor]),
+      [[.2,.3,"owner"],[null,.2,"owner"]]);
+    const changedAt=history.items[0].created_at;
+    for (const [id,date,rate] of [["late-payment",changedAt-1,.2],["new-rule",changedAt,.3]]) {
+      example.order.push(head(id,11,11,"paid",{created_time:date,paid_at:changedAt+1000,_updatedAt:changedAt+1000}));
+      example.order_details.push({_id:"l-"+id,order:{_id:id},sales_consultant:{_id:"seed"},
+        lineitem_sku:"S200M1XNAH",lineitem_quantity:1,lineitem_price_fcy:120});
+      const commission=(await call(`/api/finance/orders/${id}?invoices=0`)).commissions[0];
+      assert.equal(commission.rate,rate);
+      const snap=env.DB.prepare("SELECT version_id,data FROM order_commission_rule WHERE order_id=? AND staff_id='seed'").bind(id).first();
+      assert.equal(snap.version_id,commission.commission_rule.version_id);
+      assert.equal(JSON.parse(snap.data).reorder_rate,rate);
+    }
+    now+=62000;
+    await drive({});
+    const withNewOrders=(await call("/api/finance/settlements?period=2026-11")).items.find(r=>r.staff_id==="seed");
+    assert.equal(withNewOrders.payable_amount,115.5);
 
     await drive({q:"case-01"});
     const searched=await call("/api/finance/orders?period=2026-09&q=case-01");
@@ -430,11 +453,11 @@ test("verified CRM accounts activate staff rules on an already initialized site"
   try {
     example.sales_staff.push({_id:"real-eraz-id",sales_agent:"user417928"},{_id:"other-id",sales_agent:"user4179280"});
     example.sales_staff.push(
-      {_id:"1856505376513255",sales_agent:"N. Mooij",status:"inactive"},
       {_id:"1856505376515127",sales_agent:"P. Palak",status:"inactive"},
       {_id:"other-nathan",sales_agent:"Nathan Mooij"},{_id:"other-palak",sales_agent:"Paweł Palak"},
     );
     example.order_details.find(r=>r._id==="l-current").sales_consultant={_id:"real-eraz-id"};
+    example.order_details.find(r=>r._id==="l-old").sales_consultant={_id:"1856505376513255"};
     const advance=()=>call("/api/finance/preview/advance",{period:"2026-11"});
     await advance();
     const meta=await call("/api/finance/meta");
@@ -455,6 +478,9 @@ test("verified CRM accounts activate staff rules on an already initialized site"
       assert.deepEqual([rule.configured,rule.starter_rate,rule.reorder_rate,rule.signing_fee,rule.settlement_currency],
         [true,.08,.08,150,"EUR"]);
     }
+    const nathan=(await call("/api/finance/orders/old?invoices=0")).commissions[0];
+    assert.equal(nathan.staff_name,"Nathan Mooij");
+    assert.equal(nathan.rate,.08);
     await advance();
     assert.equal((await call("/api/finance/meta")).revision,meta.revision);
   } finally {
