@@ -1,4 +1,4 @@
-import { chinaDate, dateMs, mapLimited, monthFilter, number, reference, references } from "./crm.js";
+import { chinaDate, condition, dateMs, mapLimited, monthFilter, number, reference, references } from "./crm.js";
 import { configuredPeople } from "./finance.js";
 
 const core=["_id","ci_no","_createdAt","_updatedAt","order","lookup_e44665bb2bb","customer","invoice_date","currency",
@@ -133,4 +133,47 @@ export async function ciFulfillmentProbe(crm) {
         .map(at=>chinaDate(at).slice(0,7))).size>1).length,
       fulfillmentIds:normal.filter(ci=>ci.shopify_fulfillment_id).length,pdfAttachments:normal.filter(ci=>references(ci.pdf_attachment).length||Array.isArray(ci.pdf_attachment)&&ci.pdf_attachment.length).length,
       pdfUrls:normal.filter(ci=>ci.pdf_url).length,pdfHosts,formulaMatches,novInvoiceCount:monthQuery.data?.total,monthError:monthQuery.error}};
+}
+
+export async function ciItemProbe(crm,db) {
+  const keys=["commercial_invoice_item","order_fulfillment_line","customer","credit_note"];
+  const defs=Object.fromEntries(await mapLimited(keys,3,async key=>[key,await crm.meta(key)]));
+  const usable=f=>/sku|variant|goods|product|price|quantity|qty|amount|discount|exclude|fulfill|commercial.invoice|sales.consultant|after.sales|credit|currency|shipp|tax|门店|销售|折扣|发货/i
+    .test(String(f.apiName)+" "+label(f))&&!/phone|email|address|number_code|pdf/.test(f.apiName);
+  const schemas=Object.fromEntries(keys.map(k=>[k,(defs[k].fields||[]).filter(usable).map(field)]));
+  const latest={orderBy:[{field:"_createdAt",direction:"desc"}]};
+  const {items:cis}=await crm.query("commercial_invoice",{size:40,select:[...core,"type","shopify_fulfillment_id"],...latest});
+  const ciIds=cis.map(ci=>reference(ci._id));
+  const lines=await attempt(()=>crm.related("commercial_invoice_item","commercial_invoice",ciIds,{select:[...new Set(
+    ["_id","order","order_detail",...schemas.commercial_invoice_item.map(f=>f.key)])]}),[]);
+  const byCI=new Map();
+  for (const line of lines.data) {
+    const ci=reference(line.commercial_invoice);
+    byCI.set(ci,[...(byCI.get(ci)||[]),line]);
+  }
+  const base=cis.find(row=>byCI.has(reference(row._id))&&reference(row.customer))??cis[0];
+  const customer=reference(base?.customer);
+  const stores=customer?await crm.related("customer","_id",[customer],{lookup:false,select:["_id","sales_consultant"]}):[];
+  const staff=reference(stores[0]?.sales_consultant);
+  const nested=condition("commercial_invoice","customer",{_id:staff});
+  const fieldPath=JSON.parse(nested.left.settings);
+  fieldPath.fieldPath.push({objectApiName:"customer",fieldApiName:"sales_consultant"});
+  nested.left.settings=JSON.stringify(fieldPath);
+  const alternatives={customerIn:condition("commercial_invoice","customer",[{_id:customer}],"in"),
+    customerHasAny:condition("commercial_invoice","customer",[{_id:customer}],"hasAnyOf"),nestedSales:nested};
+  const filters=Object.fromEntries(await mapLimited(Object.entries(alternatives),2,async ([k,c])=>[k,await attempt(async()=>{
+    const {items}=await crm.query("commercial_invoice",{size:70,select:["_id","customer"],conditions:[c],...latest});
+    return {matches:items.length,includesSample:items.some(row=>reference(row._id)===reference(base?._id))};
+  })]));
+  const moneyFields=schemas.commercial_invoice_item.map(x=>x.key).filter(k=>/amount|price|subtotal|total|discount|tax/i.test(k));
+  const numeric=lines.data.slice(0,12).map(r=>Object.fromEntries([["qty",number(r.quantity)],...moneyFields.map(k=>[k,number(r[k])])]));
+  const detailed=cis.filter(ci=>byCI.has(reference(ci._id)));
+  const compareTotals=Object.fromEntries(moneyFields.map(k=>[k,{withNumber:lines.data.filter(r=>number(r[k])!==null).length,
+    equalsSubtotal:detailed.filter(ci=>Math.abs(byCI.get(reference(ci._id)).reduce((n,r)=>n+(number(r[k])||0),0)-(number(ci.subtotal_amount)||0))<.02).length,
+    timesQtyEqualsSubtotal:detailed.filter(ci=>Math.abs(byCI.get(reference(ci._id)).reduce((n,r)=>n+(number(r[k])||0)*(number(r.quantity)||0),0)-(number(ci.subtotal_amount)||0))<.02).length}]));
+  const staffSet=new Set((await configuredPeople(db)).map(row=>row.staff_id));
+  const configured=staffSet.has(staff);
+  return {schemas,filters,sample:{headers:cis.length,lineError:lines.error,lines:lines.data.length,hasLines:detailed.length,
+    linkOrderDetail:lines.data.filter(r=>reference(r.order_detail)).length,linkedFulfillment:lines.data.filter(r=>reference(r.fulfillment_line)).length,configured},
+    compareTotals,numeric};
 }

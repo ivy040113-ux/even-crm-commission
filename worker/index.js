@@ -6,7 +6,7 @@ import { all, configuredPeople, fxRows, getOrder, getOrders, one, orderInvoices,
 import { batchDetail, listAdjustments, manualAdjustment } from "./settlements.js";
 import { advance, listExceptions, overviewPreview, previewDetails, settlementPreview } from "./preview.js";
 import { exportPeriod } from "./excel.js";
-import { ciFulfillmentProbe, ciSourceProbe } from "./ci-source-probe.js";
+import { ciFulfillmentProbe, ciItemProbe, ciSourceProbe } from "./ci-source-probe.js";
 
 const json = (body,status=200)=>Response.json(body,{status,headers:{"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}});
 const staticFiles={
@@ -103,6 +103,10 @@ export default {
     const url=new URL(request.url);
     const {pathname:path}=url;
     if (request.method==="GET"&&path==="/healthz") {
+      if (url.searchParams.get("check")==="ci-items") {
+        try { return json(await ciItemProbe(makeCRM(env,{fresh:true}),env.DB)); }
+        catch (error) { return json({error:error instanceof AppError?error.message:"无法核对 CI 商品金额"},502); }
+      }
       if (url.searchParams.get("check")==="ci-fulfillment") {
         try { return json(await ciFulfillmentProbe(makeCRM(env,{fresh:true}))); }
         catch (error) { return json({error:error instanceof AppError?error.message:"无法核对发货表"},502); }
