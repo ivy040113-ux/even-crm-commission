@@ -1,5 +1,5 @@
 import { AppError, chinaDate, chunks, condition, dateMs, monthFilter, reference, references, relativeMonth } from "./crm.js";
-import { all, applyStaffCommission, exchange, fxRows, hydrate, one, orderIndex, readJson, run, saveOrderRuleSnapshots, staffCommissionRules, STAFF_RULE_POLICY, statement } from "./finance.js";
+import { all, applyStaffCommission, exchange, fxRows, hydrate, one, orderIndex, readJson, run, staffCommissionRules, STAFF_RULE_POLICY, statement } from "./finance.js";
 import { orderScopeFilters } from "./order-scope.js";
 import { KIT_POLICY } from "./starter-kit.js";
 
@@ -315,12 +315,15 @@ export async function repriceStaff(db,period) {
     if (JSON.stringify(row)!==data) updated.push(row);
   }
   for (const group of chunks(updated,350)) {
-    await saveOrderRuleSnapshots(db,group);
     await db.batch(chunks(group,25).map(part=>statement(db,`UPDATE preview_item AS i
       SET data=j.value,eligible=json_extract(j.value,'$.eligible')
       FROM json_each(?) j WHERE i.period=? AND i.order_id=json_extract(j.value,'$.order_id')
        AND i.staff_id=json_extract(j.value,'$.staff_id')`,JSON.stringify(part),period)));
   }
+  await run(db,`INSERT OR IGNORE INTO order_commission_rule(order_id,staff_id,version_id,order_date,data,calculated_at)
+    SELECT order_id,staff_id,json_extract(data,'$.commission_rule.version_id'),json_extract(data,'$.order_date'),
+      json_extract(data,'$.commission_rule'),? FROM preview_item
+    WHERE period=? AND json_type(data,'$.commission_rule')='object'`,Date.now(),period);
 }
 
 function derive(period,result,quotes) {
