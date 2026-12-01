@@ -1,26 +1,53 @@
-# CRM 财务佣金结算 · Sites 版
+# CRM 发票佣金计提 · Sites 版
 
-这是仅在 ChatGPT Sites 上运行的财务工作台。原生页面由 Worker 托管，服务端通过飞书 CRM OpenAPI 分页读取订单、付款发票和售后。Worker 内存短暂复用读取结果，页面不需要把 CRM 数据保存到本地或手动执行全量同步。
+这是在 ChatGPT Sites 上运行的佣金计提工作台。页面由 Worker 托管，服务端通过飞书 CRM OpenAPI 只读查询订单、CI、商品行、售后单、Credit Note 和退款明细。CRM 凭证只存在于 Sites 服务端密钥中。
 
-## 财务口径
+## 当前核算口径
 
-- **订单应计佣金**与**应结销售佣金**是两个独立页面：前者按 CI 日期所在月归集，后者在订单全额回款月形成应结预览。
-- 两个页面共用 `worker/commission-engine.js`：销售归属取原订单行；首包保留计佣主品及特殊 RF 规则；Reorder 的商品行均进入计佣范围，VAT、运费不作为商品计佣。
-- 同一“订单＋销售”使用确定性 `commission_id`，CI 应计明细、实际回款应结结果及历史批次关联到 `commission_ledger`，CI 明细分行保存在 `commission_accrual_entry`。
-- 非 USD 订单使用原币单价和折扣，只有进入应结预览时换算成销售结算币种。
-- 回款资格以订单头和最终回款日期为准。选择应结月份后，只考虑该月回款的订单。
-- 打开页面时自动检查 CRM。已完成的结果先显示，页面可见时每 60 秒检查一次增量。
-- 费率、汇率、人工复核、统一佣金台账、预览任务、退款调整和审计保存在 Sites 的 D1。
+- 页面固定为 **总览、发票佣金计提、异常中心、销售与 SKU 规则**。
+- 仅统计有效 OP／2B 订单的订单型 CI；CE、测试单、售后单、已取消 CI 和已取消订单不形成正向计提。
+- 以 CI `_createdAt` 的中国时区自然月作为计提月，不使用订单月、`invoice_date`、付款状态或回款月。
+- CI 按实际发货商品行计算；销售归属取原订单商品行。首／复购由客户原订单判断，费率按原订单日期和历史快照选取。
+- 首包签约费只在第一张有效且含计佣商品的 CI 上形成一次；首包全退时形成一次性签约费冲回。
+- 售后退款按 Credit Note 创建月形成独立的负向记录，不改写原 CI 的正向台账。
+- 普通 Invoice、PI、订单头付款状态、实际应付、支付批次、汇率换算和月结锁定均不参与当前计算。
 
-趋势按所选应结月往前展示 12 个月，以订单原币分别汇总商品佣金。没有合格订单的已计算月份显示 0。初次读取时优先准备所选月，再按期处理历史。
+## 统一台账
 
-异常中心先筛选所选月已核对订单，再分页显示。四类为订单与商品、人员与结算规则、回款待核对、退款与调整。缺最终回款日期的已付订单标记为未归期。
+`drizzle/0005_invoice_accrual_only.sql` 新增 `invoice_commission_entry`，记录三类数据：
 
-预览索引、订单计算结果与统一佣金台账保存在 Sites D1。预览任务分步推进，支持刷新页面后继续。当前版本提供自动预览与 Excel 导出，不生成正式月结批次；确认、锁定和登记支付接口处于停用状态。
+- `ci`：CI 发货计提；
+- `refund`：商品退款冲减；
+- `signing_reversal`：首包全退后的签约费冲回。
+
+同一“订单＋销售”使用确定性的 `commission_id`。每条记录保存来源、期间、原币、费率、规则版本、异常和商品行明细，支持重算和 Excel 导出。
+
+早期迁移继续保留，以避免破坏性删除线上历史数据；当前运行代码不再引用旧结算台账。
+
+## 退款关联
+
+有效退款链为 `after_sales_order + credit_note + refund_details`，Credit Note 的 `active` 和 `used` 状态均可参与。退款通过以下证据回溯原 CI：
+
+1. 原订单及原 CI 计提台账；
+2. CI 商品行快照和原订单行销售；
+3. 退款 SKU 与 CRM SKU 的直接对应或别名；
+4. 商品标题、数量及折后金额的唯一匹配。
+
+运费和税不冲商品佣金；价格调整、缺原 CI、缺销售、多候选或无法唯一分摊时进入异常中心，不自动平分、不虚构负数。别名可在“销售与 SKU 规则 → 退款 SKU 别名”维护。
+
+## 首包配置
+
+`worker/starter-kit.js` 保存 `4+6` 和 `4+11+1` 模板及 `starter-kit-scope-v2` 版本。两类首包均要求英文、法文折页各 1 件；Reserved Frame 分别为 6 和 11，Gift-ambassador frame 分别为 0 和 1。模板差异需要人工复核，复核记录包含模板版本和差异快照。
+
+## 同步与历史初始化
+
+- 查看总览、计提或异常页会重算所选月；“同步所选月”使用全新 CRM 查询再重算。
+- “同步全部历史”先定位最早 CI／Credit Note 月份，再由浏览器逐月调用服务端重算，直至当前月。每次请求只处理一个月，避免全量数据在单个请求中超时；中断时已完成的月份会保留，可重新执行。
+- 生产首次发布需确认 `0005_invoice_accrual_only.sql` 已应用，再执行全部历史同步。重算只写本地计提台账，不修改 CRM。
 
 ## 构建与验证
 
-使用 Node.js 24 或更新版本运行：
+使用 Node.js 24 或更新版本：
 
 ```bash
 npm ci
@@ -28,12 +55,18 @@ npm run build
 npm test
 ```
 
-构建结果在 `dist/`，Worker 入口为 `dist/server/index.js`。D1 初始迁移在 `drizzle/`。Sites 保证访问权限，应用接口另要求 Sites 提供的登录身份。
+构建结果位于 `dist/`，Worker 入口为 `dist/server/index.js`。测试覆盖 CI 创建月、首包签约费、费率快照、多销售异常、旧 SKU 退款匹配、`used` 状态、缺原 CI 异常、首包全退冲回和 XLSX 结构。
 
-在 Sites 运行时密钥中配置 `CRM_CLIENT_ID` 和 `CRM_CLIENT_SECRET`。CRM 对象命名空间可通过 `CRM_NAMESPACE` 配置。仓库、浏览器和产物中只保留变量名。
+在 Sites 运行时密钥中配置 `CRM_CLIENT_ID` 和 `CRM_CLIENT_SECRET`；对象命名空间可通过 `CRM_NAMESPACE` 配置。仓库、浏览器和导出文件中只保留变量名，不保存密钥。
 
 ## 同步到 GitHub
 
-GitHub 仓库的 `sites` 分支保存此版本的前后端源码、数据库迁移和测试。现有 `main` 分支保存早期 Python 版。
+GitHub 仓库 `ivy040113-ux/even-crm-commission` 的 `sites` 分支保存此前后端源码、迁移和测试，`main` 分支保留早期 Python 版。
 
-新 checkout 登录 GitHub 后运行一次 `sh scripts/setup-github-sync.sh`。之后在本地 `main` 或 `sites` 分支提交代码时，Git 会自动推送到 GitHub 的 `sites` 分支。Sites 发布和运行数据由站点独立管理。
+新 checkout 登录 GitHub 后运行一次：
+
+```bash
+sh scripts/setup-github-sync.sh
+```
+
+提交前需完成构建和测试。Sites 发布与运行数据由站点独立管理。

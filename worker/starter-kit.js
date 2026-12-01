@@ -1,4 +1,4 @@
-export const KIT_POLICY = "starter-kit-scope-v1";
+export const KIT_POLICY = "starter-kit-scope-v2";
 const channelOptions = {
   option_5d714f6578e:"OP",
   option_d714f6578e5:"CE",
@@ -9,11 +9,15 @@ const common = {
   S200M1XNAH:1, S200M1XNAZ:1, S200M1XNBH:1, S200M1XNBL:1,
   S200P1XXAH:1, S200P1XXAZ:1, S200P1XXBH:1, S200P1XXBL:1,
   B210M1AXXX:1, B210M1DXXX:1, B210K1OXXX:2, "30510088":1, "30510054":1,
+  "30510131":1, "30510134":1,
 };
 const templates = {
   "4+6":{...common,"99990006":6,"99990003":0},
   "4+11+1":{...common,"99990006":11,"99990003":1},
 };
+export function starterKitTemplates() {
+  return JSON.parse(JSON.stringify({policy:KIT_POLICY,channel:"OP",brochure_skus:brochures,templates}));
+}
 export function checkStarterKit(sourceChannel,lines) {
   const channel=channelOptions[sourceChannel];
   if (channel==="CE") return null;
@@ -31,7 +35,6 @@ export function checkStarterKit(sourceChannel,lines) {
   // Keep all quantities of a required SKU until CRM can distinguish same-SKU add-ons.
   const compare=option=>{
     const requirements=Object.entries(templates[option]).map(([sku,expected])=>({sku,expected,actual:actual(sku)}));
-    requirements.push({sku:brochures.join(" / "),expected:1,actual:brochureQty});
     return {option,differences:requirements.filter(x=>x.expected!==x.actual)};
   };
   const option=reserved===11||(reserved!==6&&gift>0)?"4+11+1":"4+6";

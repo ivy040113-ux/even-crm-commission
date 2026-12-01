@@ -1,116 +1,129 @@
-import { commissionId } from "./commission-engine.js";
+import { AppError, chunks, monthCheck, number } from "./crm.js";
+import { readJson, round } from "./rules.js";
 
-const parse = value => typeof value === "string" ? JSON.parse(value) : value;
-const statement = (db, sql, ...args) => db.prepare(sql).bind(...args);
-const run = (db, sql, ...args) => statement(db, sql, ...args).run();
-const all = async (db, sql, ...args) => (await statement(db, sql, ...args).all()).results;
-const one = (db, sql, ...args) => statement(db, sql, ...args).first();
-const groups = (rows, size = 25) => Array.from({length: Math.ceil(rows.length / size)}, (_, i) => rows.slice(i * size, (i + 1) * size));
+const columns = ["entry_id","entry_kind","period","occurred_at","source_id","commission_id","order_id","order_name","ci_id","ci_no",
+  "staff_id","staff_name","order_kind","order_date","currency","base_amount","rate","commission_amount","signing_fee","signing_currency",
+  "rule_version","issues","data","updated_at"];
 
-function settlementStatus(row) {
-  if (row.missing_fx?.length || row.payment_status === "review" || row.exceptions?.length) return "review";
-  return row.eligible ? "eligible" : "pending";
-}
-
-export async function saveSettlementLedger(db, commissions) {
-  const rows = commissions.filter(row => row.order_id && row.staff_id);
-  const now = Date.now();
-  for (const part of groups(rows)) {
-    await db.batch(part.map(row => db.prepare(`INSERT INTO commission_ledger(
-      commission_id,order_id,staff_id,staff_name,order_kind,order_date,currency,rule_version,
-      base_amount,commission_amount,signing_fee,signing_currency,payment_status,paid_at,payable_month,
-      settlement_status,created_at,updated_at
-    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(commission_id) DO UPDATE SET
-      staff_name=excluded.staff_name,order_kind=excluded.order_kind,order_date=excluded.order_date,
-      currency=excluded.currency,rule_version=excluded.rule_version,base_amount=excluded.base_amount,
-      commission_amount=excluded.commission_amount,signing_fee=excluded.signing_fee,
-      signing_currency=excluded.signing_currency,payment_status=excluded.payment_status,
-      paid_at=excluded.paid_at,payable_month=excluded.payable_month,settlement_status=excluded.settlement_status,
-      settlement_amount=CASE WHEN excluded.settlement_status='eligible' THEN commission_ledger.settlement_amount ELSE NULL END,
-      settlement_currency=CASE WHEN excluded.settlement_status='eligible' THEN commission_ledger.settlement_currency ELSE NULL END,
-      updated_at=excluded.updated_at`).bind(
-      commissionId(row.order_id, row.staff_id), row.order_id, row.staff_id, row.staff_name ?? null,
-      row.order_kind ?? null, row.order_date ?? null, row.currency ?? null, row.commission_rule?.version_id || null,
-      row.net_base_usd ?? null, row.commission_usd ?? null, row.signing_fee_due ?? null, row.signing_fee_currency ?? null,
-      row.payment_status ?? null, row.paid_at ?? null, row.paid_month ?? null, settlementStatus(row), now, now,
-    )));
-  }
-}
-
-export async function saveConvertedSettlementLedger(db, period, commissions) {
-  const rows = commissions.filter(row => row.order_id && row.staff_id && row.paid_month === period);
-  for (const part of groups(rows)) {
-    await db.batch(part.map(row => db.prepare(`UPDATE commission_ledger SET
-      settlement_amount=?,settlement_currency=?,settlement_status=?,updated_at=?
-      WHERE commission_id=?`).bind(
-      row.settlement_amount ?? null, row.settlement_currency || null, settlementStatus(row), Date.now(),
-      commissionId(row.order_id, row.staff_id),
-    )));
-  }
-}
-
-export async function saveAccrualLedger(db, period, accruals) {
-  const rows = accruals.filter(row => row.order_id && row.staff_id);
-  const now = Date.now();
-  const sourceIds = [...new Set(rows.map(row => row.ci_id))];
-  await run(db, `DELETE FROM commission_accrual_entry WHERE period=? AND (
-    ?='[]' OR source_id NOT IN (SELECT value FROM json_each(?)))`, period, JSON.stringify(sourceIds), JSON.stringify(sourceIds));
-  for (const part of groups(rows)) {
-    const commands = [];
-    for (const row of part) {
-      const id = commissionId(row.order_id, row.staff_id);
-      commands.push(db.prepare(`INSERT INTO commission_ledger(
-        commission_id,order_id,staff_id,staff_name,order_kind,order_date,currency,rule_version,
-        base_amount,commission_amount,signing_fee,signing_currency,accrual_status,created_at,updated_at
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(commission_id) DO UPDATE SET
-        staff_name=excluded.staff_name,order_kind=excluded.order_kind,order_date=excluded.order_date,
-        currency=COALESCE(commission_ledger.currency,excluded.currency),
-        rule_version=COALESCE(excluded.rule_version,commission_ledger.rule_version),
-        base_amount=COALESCE(commission_ledger.base_amount,excluded.base_amount),
-        commission_amount=COALESCE(commission_ledger.commission_amount,excluded.commission_amount),
-        signing_fee=COALESCE(commission_ledger.signing_fee,excluded.signing_fee),
-        signing_currency=COALESCE(commission_ledger.signing_currency,excluded.signing_currency),
-        accrual_status=excluded.accrual_status,updated_at=excluded.updated_at`).bind(
-        id, row.order_id, row.staff_id, row.staff_name ?? null, row.order_kind ?? null, row.order_date ?? null, row.currency ?? null,
-        row.commission_rule?.version_id || null, row.base ?? null, row.commission ?? null, row.signing_fee ?? null,
-        row.signing_currency ?? null, row.issues.length ? "review" : "accrued", now, now,
-      ));
-      commands.push(db.prepare(`INSERT INTO commission_accrual_entry(
-        commission_id,source_id,period,amount,currency,signing_fee,signing_currency,issues,data,updated_at
-      ) VALUES (?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(commission_id,source_id) DO UPDATE SET
-        period=excluded.period,amount=excluded.amount,currency=excluded.currency,
-        signing_fee=excluded.signing_fee,signing_currency=excluded.signing_currency,
-        issues=excluded.issues,data=excluded.data,updated_at=excluded.updated_at`).bind(
-        id, row.ci_id, period, row.commission ?? null, row.currency ?? null, row.signing_fee ?? null,
-        row.signing_currency ?? null, JSON.stringify(row.issues), JSON.stringify(row), now,
-      ));
-    }
-    await db.batch(commands);
-  }
-  await run(db, `UPDATE commission_ledger SET accrual_status=CASE
-    WHEN NOT EXISTS(SELECT 1 FROM commission_accrual_entry e WHERE e.commission_id=commission_ledger.commission_id) THEN 'pending'
-    WHEN EXISTS(SELECT 1 FROM commission_accrual_entry e WHERE e.commission_id=commission_ledger.commission_id AND e.issues<>'[]') THEN 'review'
-    ELSE 'accrued' END`);
-}
-
-export async function getCommissionLedger(db, id) {
-  const row = await one(db, `SELECT l.*,(SELECT p.order_name FROM preview_order p WHERE p.order_id=l.order_id
-    ORDER BY p.period DESC LIMIT 1) AS order_name FROM commission_ledger l WHERE l.commission_id=?
-    AND EXISTS(SELECT 1 FROM rule r WHERE r.kind='staff' AND json_extract(r.data,'$.staff_id')=l.staff_id
-      AND json_extract(r.data,'$.staff_id') NOT LIKE 'manual:%')`, id);
-  if (!row) return null;
-  const [entries, batches] = await Promise.all([
-    all(db, "SELECT * FROM commission_accrual_entry WHERE commission_id=? ORDER BY period DESC,source_id", id),
-    all(db, `SELECT b.batch_id,b.period,b.status,b.currency,b.data FROM batch b
-      JOIN job_item j ON j.job_id=b.job_id AND j.staff_id=b.staff_id
-      WHERE j.order_id=? AND b.staff_id=? AND j.eligible=1 ORDER BY b.period DESC`, row.order_id, row.staff_id),
-  ]);
+function sqlRow(row) {
   return {
-    ...row,
-    accrual_entries: entries.map(entry => ({...entry, issues: parse(entry.issues), detail: parse(entry.data)})),
-    batches: batches.map(batch => ({...batch, data: parse(batch.data)})),
+    ...row, order_name: row.order_name || null, ci_id: row.ci_id || null, ci_no: row.ci_no || null,
+    staff_name: row.staff_name || null, order_kind: row.order_kind || null, order_date: row.order_date || null,
+    currency: row.currency || null, base_amount: row.base_amount ?? null, rate: row.rate ?? null,
+    commission_amount: row.commission_amount ?? null, signing_fee: row.signing_fee ?? 0, signing_currency: row.signing_currency || null,
+    rule_version: row.rule_version || null, issues: JSON.stringify(row.issues || []), data: JSON.stringify(row.data || {}), updated_at: Date.now(),
   };
+}
+
+async function upsertEntries(db, rows) {
+  for (const group of chunks(rows.map(sqlRow), 100)) {
+    await db.prepare(`INSERT INTO invoice_commission_entry(${columns.join(",")})
+      SELECT ${columns.map(column => `json_extract(value,'$.${column}')`).join(",")} FROM json_each(?) WHERE true
+      ON CONFLICT(entry_id) DO UPDATE SET ${columns.filter(column => column !== "entry_id").map(column => `${column}=excluded.${column}`).join(",")}`)
+      .bind(JSON.stringify(group)).run();
+  }
+}
+
+export async function saveCIEntries(db, period, rows) {
+  if (period) {
+    monthCheck(period);
+    await db.prepare("DELETE FROM invoice_commission_entry WHERE period=? AND entry_kind='ci'").bind(period).run();
+  }
+  await upsertEntries(db, rows);
+}
+
+export async function saveRefundEntries(db, period, rows) {
+  monthCheck(period);
+  await db.prepare("DELETE FROM invoice_commission_entry WHERE period=? AND entry_kind IN ('refund','signing_reversal')").bind(period).run();
+  await upsertEntries(db, rows);
+}
+
+export function parseEntry(row) {
+  return {...row, issues: readJson(row.issues || "[]"), data: readJson(row.data || "{}")};
+}
+
+export async function listEntries(db, {period, staff_id = "", kind = "", page = 1, size = 20} = {}) {
+  monthCheck(period);
+  const conditions = ["period=?"], args = [period];
+  if (staff_id) { conditions.push("staff_id=?"); args.push(staff_id); }
+  if (kind === "ci") conditions.push("entry_kind='ci'");
+  if (kind === "refund") conditions.push("entry_kind IN ('refund','signing_reversal')");
+  const where = conditions.join(" AND ");
+  const total = Number((await db.prepare(`SELECT COUNT(*) count FROM invoice_commission_entry WHERE ${where}`).bind(...args).first())?.count || 0);
+  const pages = Math.ceil(total / size), current = pages ? Math.min(Math.max(1, Number(page) || 1), pages) : 1;
+  const rows = (await db.prepare(`SELECT * FROM invoice_commission_entry WHERE ${where}
+    ORDER BY occurred_at DESC,entry_id DESC LIMIT ? OFFSET ?`).bind(...args, size, (current - 1) * size).all()).results;
+  return {items: rows.map(parseEntry), total, page: current, pages, size};
+}
+
+export async function periodSummary(db, period) {
+  monthCheck(period);
+  const rows = (await db.prepare(`SELECT currency,
+    COUNT(DISTINCT CASE WHEN entry_kind='ci' AND issues='[]' AND commission_amount IS NOT NULL THEN ci_id END) ci_count,
+    SUM(CASE WHEN entry_kind='ci' AND commission_amount IS NOT NULL THEN commission_amount ELSE 0 END) shipment_amount,
+    SUM(CASE WHEN entry_kind='refund' AND commission_amount IS NOT NULL THEN commission_amount ELSE 0 END) refund_amount,
+    SUM(CASE WHEN issues<>'[]' THEN 1 ELSE 0 END) issue_count
+    FROM invoice_commission_entry WHERE period=? GROUP BY currency ORDER BY currency`).bind(period).all()).results;
+  const signingRows = (await db.prepare(`SELECT signing_currency currency,
+    SUM(CASE WHEN entry_kind='ci' AND signing_fee IS NOT NULL THEN signing_fee ELSE 0 END) accrued,
+    SUM(CASE WHEN entry_kind='signing_reversal' AND signing_fee IS NOT NULL THEN signing_fee ELSE 0 END) reversed
+    FROM invoice_commission_entry WHERE period=? AND signing_fee<>0 GROUP BY signing_currency ORDER BY signing_currency`).bind(period).all()).results;
+  const totals = rows.map(row => ({...row, net_amount: round((row.shipment_amount || 0) + (row.refund_amount || 0))}));
+  const signing = signingRows.map(row => ({...row, net: round((row.accrued || 0) + (row.reversed || 0))}));
+  return {
+    totals, signing, issue_count: totals.reduce((sum, row) => sum + Number(row.issue_count || 0), 0),
+    ci_count: totals.reduce((sum, row) => sum + Number(row.ci_count || 0), 0),
+  };
+}
+
+export async function overview(db, period) {
+  const [summary, staffRows] = await Promise.all([
+    periodSummary(db, period),
+    db.prepare(`SELECT staff_id,staff_name,currency,
+      COUNT(DISTINCT CASE WHEN entry_kind='ci' AND issues='[]' AND commission_amount IS NOT NULL THEN ci_id END) ci_count,
+      SUM(CASE WHEN entry_kind='ci' AND commission_amount IS NOT NULL THEN commission_amount ELSE 0 END) shipment_amount,
+      SUM(CASE WHEN entry_kind='refund' AND commission_amount IS NOT NULL THEN commission_amount ELSE 0 END) refund_amount,
+      SUM(CASE WHEN issues<>'[]' THEN 1 ELSE 0 END) issue_count
+      FROM invoice_commission_entry WHERE period=? GROUP BY staff_id,staff_name,currency ORDER BY staff_name,currency`).bind(period).all(),
+  ]);
+  return {period, ...summary, staff: staffRows.results.map(row => ({...row, net_amount: round((row.shipment_amount || 0) + (row.refund_amount || 0))}))};
+}
+
+export async function listExceptions(db, {period, type = "", q = "", page = 1, size = 30} = {}) {
+  monthCheck(period);
+  const conditions = ["period=?", "issues<>'[]'"], args = [period];
+  if (type === "ci") conditions.push("entry_kind='ci'");
+  if (type === "refund") conditions.push("entry_kind IN ('refund','signing_reversal')");
+  if (q) {
+    conditions.push("(order_name LIKE ? OR ci_no LIKE ? OR source_id LIKE ? OR order_id LIKE ? OR json_extract(data,'$.cn_no') LIKE ?)");
+    const search = `%${q}%`; args.push(search, search, search, search, search);
+  }
+  const where = conditions.join(" AND ");
+  const total = Number((await db.prepare(`SELECT COUNT(*) count FROM invoice_commission_entry WHERE ${where}`).bind(...args).first())?.count || 0);
+  const pages = Math.ceil(total / size), current = pages ? Math.min(Math.max(1, Number(page) || 1), pages) : 1;
+  const rows = (await db.prepare(`SELECT * FROM invoice_commission_entry WHERE ${where}
+    ORDER BY occurred_at DESC,entry_id DESC LIMIT ? OFFSET ?`).bind(...args, size, (current - 1) * size).all()).results;
+  return {items: rows.map(parseEntry), total, page: current, pages, size};
+}
+
+export async function commissionDetail(db, commissionId) {
+  const rows = (await db.prepare("SELECT * FROM invoice_commission_entry WHERE commission_id=? ORDER BY period,occurred_at,entry_id")
+    .bind(commissionId).all()).results.map(parseEntry);
+  if (!rows.length) throw new AppError("未找到计提台账", 404);
+  const firstCI = rows.find(row => row.entry_kind === "ci") || rows[0];
+  return {
+    commission_id: commissionId, order_id: firstCI.order_id, order_name: firstCI.order_name, staff_id: firstCI.staff_id,
+    staff_name: firstCI.staff_name, order_kind: firstCI.order_kind, order_date: firstCI.order_date, entries: rows,
+  };
+}
+
+export async function entriesForPeriod(db, period) {
+  monthCheck(period);
+  return (await db.prepare("SELECT * FROM invoice_commission_entry WHERE period=? ORDER BY occurred_at,entry_id").bind(period).all()).results.map(parseEntry);
+}
+
+export async function ciEntriesForOrders(db, orderIds) {
+  if (!orderIds.length) return [];
+  return (await db.prepare(`SELECT * FROM invoice_commission_entry WHERE entry_kind='ci'
+    AND order_id IN (SELECT value FROM json_each(?)) ORDER BY occurred_at,entry_id`).bind(JSON.stringify([...new Set(orderIds)])).all()).results.map(parseEntry);
 }

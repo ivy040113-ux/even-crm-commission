@@ -1,87 +1,57 @@
 import { strToU8, zipSync } from "fflate";
-import { AppError, chinaDate, monthCheck } from "./crm.js";
-import { all, applicableStaff, one, readJson, staffRevisionSQL } from "./finance.js";
-import { settlementPreview } from "./preview.js";
 
-const xml = value=>String(value??"").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,"")
-  .replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&apos;"}[c]));
-const col = i=>String.fromCharCode(65+i);
-const xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-const relational="http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const packageRel="http://schemas.openxmlformats.org/package/2006/relationships";
-const type="application/vnd.openxmlformats-officedocument.spreadsheetml";
-const declaration='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+const xml = value => String(value ?? "").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&apos;"}[char]));
+const time = value => value ? new Date(Number(value) < 1e12 ? Number(value) * 1000 : Number(value)).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false}) : "";
+const kind = value => ({ci: "CI 发货计提", refund: "退款冲减", signing_reversal: "签约费冲回"}[value] || value);
+const column = index => {
+  let value = "";
+  for (let number = index + 1; number > 0; number = Math.floor((number - 1) / 26)) value = String.fromCharCode(65 + (number - 1) % 26) + value;
+  return value;
+};
 
-function worksheet(data) {
-  return declaration+`<worksheet xmlns="${xmlns}"><sheetViews><sheetView workbookViewId="0">
-    <pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
-    <sheetData>${data.map((row,i)=>`<row r="${i+1}">${row.map((cell,j)=>{
-      const position=col(j)+(i+1), style=i===0?' s="1"':"";
-      if (typeof cell==="number"&&Number.isFinite(cell)) return `<c r="${position}"${style}><v>${cell}</v></c>`;
-      return `<c r="${position}" t="inlineStr"${style}><is><t xml:space="preserve">${xml(cell)}</t></is></c>`;
-    }).join("")}</row>`).join("")}</sheetData></worksheet>`;
+function sheetXml(rows, columns = null) {
+  const headers = columns?.length ? columns : [...new Set(rows.flatMap(row => Object.keys(row)))];
+  const table = [headers, ...rows.map(row => headers.map(header => row[header]))];
+  const body = table.map((row, rowIndex) => `<row r="${rowIndex + 1}">${row.map((value, columnIndex) => {
+    const ref = `${column(columnIndex)}${rowIndex + 1}`;
+    if (typeof value === "number" && Number.isFinite(value)) return `<c r="${ref}"><v>${value}</v></c>`;
+    return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xml(value)}</t></is></c>`;
+  }).join("")}</row>`).join("");
+  const widths = headers.map((header, index) => `<col min="${index + 1}" max="${index + 1}" width="${Math.min(48, Math.max(12, String(header).length * 2 + 4))}" customWidth="1"/>`).join("");
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols>${widths}</cols><sheetData>${body}</sheetData><autoFilter ref="A1:${column(Math.max(0, headers.length - 1))}${Math.max(1, table.length)}"/></worksheet>`;
 }
 
-export function workbook(tabs) {
-  const files={
-    "[Content_Types].xml":declaration+`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-      <Default Extension="xml" ContentType="application/xml"/>
-      <Override PartName="/xl/workbook.xml" ContentType="${type}.sheet.main+xml"/>
-      <Override PartName="/xl/styles.xml" ContentType="${type}.styles+xml"/>
-      ${tabs.map((_,i)=>`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="${type}.worksheet+xml"/>`).join("")}</Types>`,
-    "_rels/.rels":declaration+`<Relationships xmlns="${packageRel}"><Relationship Id="rId1" Type="${relational}/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
-    "xl/workbook.xml":declaration+`<workbook xmlns="${xmlns}" xmlns:r="${relational}"><sheets>${tabs.map(([name],i)=>
-      `<sheet name="${xml(name)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join("")}</sheets></workbook>`,
-    "xl/_rels/workbook.xml.rels":declaration+`<Relationships xmlns="${packageRel}">${tabs.map((_,i)=>
-      `<Relationship Id="rId${i+1}" Type="${relational}/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join("")}
-      <Relationship Id="rId${tabs.length+1}" Type="${relational}/styles" Target="styles.xml"/></Relationships>`,
-    "xl/styles.xml":declaration+`<styleSheet xmlns="${xmlns}"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>
-      <font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill>
-      <fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF006185"/><bgColor indexed="64"/></patternFill></fill></fills>
-      <borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="2"><xf/><xf fontId="1" fillId="2" applyFont="1" applyFill="1"/></cellXfs>
-      <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`,
-  };
-  for (const [i,[,rows]] of tabs.entries()) files[`xl/worksheets/sheet${i+1}.xml`]=worksheet(rows);
-  return zipSync(Object.fromEntries(Object.entries(files).map(([name,value])=>[name,strToU8(value)])),{level:3});
+function workbookBuffer(sheets) {
+  const entries = Object.entries(sheets), files = {};
+  files["[Content_Types].xml"] = strToU8(`<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${entries.map((_, index) => `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}</Types>`);
+  files["_rels/.rels"] = strToU8(`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+  files["xl/workbook.xml"] = strToU8(`<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${entries.map(([name], index) => `<sheet name="${xml(name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join("")}</sheets></workbook>`);
+  files["xl/_rels/workbook.xml.rels"] = strToU8(`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${entries.map((_, index) => `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`).join("")}</Relationships>`);
+  entries.forEach(([, sheet], index) => { files[`xl/worksheets/sheet${index + 1}.xml`] = strToU8(sheetXml(sheet.rows, sheet.headers)); });
+  return zipSync(files, {level: 6});
 }
 
-export async function exportPeriod(db,specified) {
-  const period=monthCheck(specified);
-  const {items:monthly,preview}=await settlementPreview(db,new URLSearchParams({period}));
-  const updating="月度佣金正在更新，请稍后导出";
-  if (preview.phase!=="ready") throw new AppError(updating,409);
-  if (!monthly.length) throw new AppError("该月没有应付佣金记录",404);
-  const records=await all(db,`SELECT i.data FROM preview_item i WHERE i.period=? AND i.eligible=1
-    AND ${applicableStaff("i.staff_id")} ORDER BY i.staff_id,i.order_id`,period);
-  if (!await one(db,`SELECT version FROM preview_month WHERE period=? AND version=? AND phase='ready'
-      AND staff_rev=(${staffRevisionSQL})`,period,preview.version)) throw new AppError(updating,409);
-  const sums=[["销售","结算币种","订单数","计算佣金","退款调整","应付佣金","结转下月"]];
-  const lines=[["订单号","佣金ID","销售","行类型","订单类型","下单日","全额回款月","订单原币","计佣净额","费率","商品佣金","签约费","签约币种","退款冲减","结算金额","结算币种"]];
-  const products=[["订单号","佣金ID","销售","订单行ID","SKU","商品类别","数量","首包角色","折前金额","折扣","计佣净额","折扣来源","订单原币"]];
-  const exchange=[["结算月","销售","源币种","目标币种","汇率","100外币折人民币(源)","100外币折人民币(目标)","汇率日期","来源"]];
-  const quotes=new Map();
-  for (const record of records) {
-    const line=readJson(record.data), d=readJson(line.detail);
-    lines.push([line.order_name,line.commission_id,line.staff_name,"订单",line.order_kind,line.order_date?chinaDate(line.order_date):"",line.paid_month,
-      line.currency,line.net_base_usd,line.rate,line.commission_usd,line.signing_fee_due,line.signing_fee_currency,line.refund_before_usd,
-      line.settlement_amount,line.settlement_currency]);
-    for (const item of d.line_details||[]) products.push([line.order_name,line.commission_id,line.staff_name,item.line_id,item.sku,item.category,item.qty,item.kit_role,
-      item.gross_usd,item.discount_usd,item.net_usd,item.discount_source,line.currency]);
-    for (const q of line.exchange_snapshot||[]) {
-      quotes.set(JSON.stringify([line.staff_id,q.source,q.target]),[period,line.staff_name,q.source,q.target,q.rate,
-        q.source_cny_per_100,q.target_cny_per_100,q.rate_date,q.source_name]);
-    }
-  }
-  for (const row of monthly) {
-    sums.push([row.staff_name,row.currency,row.order_count,row.original_amount,row.adjustment_amount,row.payable_amount,row.pending_offset]);
-    for (const a of row.adjustments||[]) lines.push([a.order_name,"",row.staff_name,"冲减","",null,period,
-      null,null,null,null,null,null,null,-a.applied,row.currency]);
-  }
-  exchange.push(...quotes.values());
-  return new Response(workbook([["销售汇总",sums],["订单明细",lines],["商品明细",products],["汇率与口径",exchange]]),{headers:{
-    "Content-Type":type+".sheet",
-    "Content-Disposition":"attachment; filename*=UTF-8''"+encodeURIComponent("CRM佣金结算_"+period+".xlsx"),
-    "Cache-Control":"private, no-store",
-  }});
+export function accrualWorkbook(period, entries, summary) {
+  const totals = summary.totals.map(row => ({类别: "商品佣金", 期间: period, 币种: row.currency, 有效计提CI数: Number(row.ci_count || 0),
+    发货计提: Number(row.shipment_amount || 0), 退款冲减: Number(row.refund_amount || 0), 净计提: Number(row.net_amount || 0), 异常记录: Number(row.issue_count || 0)}));
+  const signing = summary.signing.map(row => ({类别: "签约费", 期间: period, 币种: row.currency, 有效计提CI数: null,
+    发货计提: null, 退款冲减: null, 净计提: null, 签约费计提: Number(row.accrued || 0), 签约费冲回: Number(row.reversed || 0), 签约费净额: Number(row.net || 0), 异常记录: null}));
+  const ledger = entries.map(row => ({记录类型: kind(row.entry_kind), 期间: row.period, 发生时间: time(row.occurred_at), 订单号: row.order_name || row.order_id,
+    CI号: row.ci_no || "", 销售: row.staff_name || "", 首复购: row.order_kind || "", 币种: row.currency || "", 计提基数: row.base_amount,
+    费率: row.rate, 商品佣金: row.commission_amount, 签约费: row.signing_fee, 签约费币种: row.signing_currency || "", 规则版本: row.rule_version || "",
+    异常: (row.issues || []).join("；"), 来源ID: row.source_id, 佣金台账ID: row.commission_id}));
+  const lines = entries.filter(row => row.entry_kind === "ci").flatMap(row => (row.data.lines || []).map(line => ({
+    期间: row.period, CI号: row.ci_no || "", 订单号: row.order_name || row.order_id, 销售: row.staff_name || "", SKU: line.sku || "", 商品: line.title || "",
+    发货数量: line.qty, 折后金额: line.amount, 币种: row.currency || "", 是否计佣: line.included ? "是" : "否", 费率: row.rate,
+    原订单行ID: line.order_line_id || "", CI商品行ID: line.ci_item_id || ""})));
+  const refunds = entries.filter(row => row.entry_kind !== "ci").map(row => ({类型: kind(row.entry_kind), 冲减期间: row.period,
+    CreditNote: row.data.cn_no || "", 订单号: row.order_name || row.order_id, 原CI: row.ci_no || "", 原销售: row.staff_name || "",
+    退款SKU: row.data.refund_sku || "", 原SKU: row.data.original_sku || "", 匹配方式: row.data.match_method || "", 冲减基数: row.base_amount,
+    商品佣金冲减: row.commission_amount, 签约费冲回: row.signing_fee, 币种: row.currency || "", 异常: (row.issues || []).join("；"), 原CI台账ID: row.data.original_ci_entry_id || ""}));
+  return {buffer: workbookBuffer({
+    "月度汇总": {rows: [...totals, ...signing], headers: ["类别","期间","币种","有效计提CI数","发货计提","退款冲减","净计提","签约费计提","签约费冲回","签约费净额","异常记录"]},
+    "统一计提台账": {rows: ledger, headers: ["记录类型","期间","发生时间","订单号","CI号","销售","首复购","币种","计提基数","费率","商品佣金","签约费","签约费币种","规则版本","异常","来源ID","佣金台账ID"]},
+    "CI商品明细": {rows: lines, headers: ["期间","CI号","订单号","销售","SKU","商品","发货数量","折后金额","币种","是否计佣","费率","原订单行ID","CI商品行ID"]},
+    "退款冲减": {rows: refunds, headers: ["类型","冲减期间","CreditNote","订单号","原CI","原销售","退款SKU","原SKU","匹配方式","冲减基数","商品佣金冲减","签约费冲回","币种","异常","原CI台账ID"]},
+  }), fileName: `发票佣金计提_${period}.xlsx`};
 }

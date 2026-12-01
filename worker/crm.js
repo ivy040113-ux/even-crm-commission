@@ -4,14 +4,13 @@ const memo = new Map();
 let auth;
 
 export const fields = {
-  order: ["_id","_updatedAt","name","customer","customer_type","financial_status_1","paid_at","order_type","total_fcy","total_usd","shipping_fcy","taxes_fcy","discount_amount_fcy","discount_amount_usd","created_time","email","total_currency_fcy_1"],
-  order_details: ["_id","order","lineitem_sku","lineitem_title","lineitem_quantity","lineitem_price_fcy","lineitem_price_usd","lookup_8e2853ef075","sales_consultant"],
-  order_details_discount: ["_id","shop_money_amount","presentment_money_amount"],
+  order: ["_id","_updatedAt","name","customer","customer_type","financial_status_1","order_type","created_time"],
+  order_details: ["_id","order","lineitem_sku","lineitem_title","lineitem_quantity","sales_consultant"],
   sales_staff: ["_id","sales_agent","status"],
   customer: ["_id","client_name"],
-  currency: ["_id","iso_code"],
-  payment_invoice: ["_id","_createdAt","pi_no","order","status"],
-  commercial_invoice: ["_id","_createdAt","ci_no","order","status"],
+  commercial_invoice: ["_id","_createdAt","ci_no","invoice_date","customer","order","type","currency","status","subtotal_amount"],
+  commercial_invoice_item: ["_id","commercial_invoice","order_detail","fulfillment_line","quantity","unit_price","discount","amount"],
+  order_fulfillment_line: ["_id","fulfilled_at","fulfilled_quantity","commercial_invoice"],
   after_sales_order: ["_id","_createdAt","as_id","order","refund","refund_status","description","currency_code"],
   credit_note: ["_id","_createdAt","_updatedAt","cn_no","order_no","amount","status","currency_code"],
   refund_details: ["_id","_createdAt","order_no","lookup_1e244ada11f","description","qty","sku","unit_price","refund_amount"],

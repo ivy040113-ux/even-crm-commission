@@ -3,126 +3,72 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Even Realities · 佣金结算</title>
-  <link rel="icon" type="image/png" href="/even-realities-icon.png" />
+  <title>逸文科技 · 销售佣金计提</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+<div id="app" class="app">
   <aside class="sidebar">
-    <div class="brand">
-      <img class="brand-logo" src="/even-realities.png" alt="Even Realities" width="596" height="60" />
-    </div>
+    <div class="brand"><span class="brand-mark">E</span><div><strong>逸文科技</strong><span>销售佣金计提</span></div></div>
+    <div class="nav-caption">财务工作台</div>
     <nav class="nav">
-      <button class="nav-item active" data-tab="dashboard">总览</button>
-      <button class="nav-item" data-tab="settlements">应结销售佣金</button>
-      <button class="nav-item" data-tab="accruals">订单应计佣金</button>
-      <button class="nav-item" data-tab="orders">订单佣金</button>
-      <button class="nav-item" data-tab="exceptions">异常中心</button>
-      <button class="nav-item" data-tab="rules">人员管理</button>
+      <button class="nav-item active" data-tab="dashboard" aria-current="page"><svg viewBox="0 0 24 24"><path d="M4 13h6V4H4v9Zm0 7h6v-4H4v4Zm10 0h6v-9h-6v9Zm0-16v4h6V4h-6Z"/></svg>总览</button>
+      <button class="nav-item" data-tab="accruals"><svg viewBox="0 0 24 24"><path d="M6 2h9l4 4v16H6V2Zm8 2v4h4M9 12h7M9 16h7M9 8h2"/></svg>发票佣金计提</button>
+      <button class="nav-item" data-tab="exceptions"><svg viewBox="0 0 24 24"><path d="m12 3 10 18H2L12 3Zm0 6v5m0 3v1"/></svg>异常中心</button>
+      <button class="nav-item" data-tab="rules"><svg viewBox="0 0 24 24"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Zm7.4-3.5a7 7 0 0 0-.1-1l2-1.6-2-3.4-2.4 1a8 8 0 0 0-1.8-1L14.8 2h-4l-.3 2.6a8 8 0 0 0-1.8 1l-2.4-1-2 3.4 2 1.6a7 7 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a8 8 0 0 0 1.8 1l.3 2.6h4l.3-2.6a8 8 0 0 0 1.8-1l2.4 1 2-3.4-2-1.6a7 7 0 0 0 .1-1Z"/></svg>销售与 SKU 规则</button>
     </nav>
+    <div class="sidebar-foot"><span class="status-dot"></span>生产 CRM · 只读接口<div>按 CI 创建月重算 · 原币台账</div></div>
   </aside>
-
   <main class="main">
-    <header class="topbar">
-      <h1 id="pageTitle">总览</h1>
-      <div class="top-actions">
-        <label id="periodPicker" class="period-picker"><span id="periodLabel">结算月</span><input id="globalPeriod" class="input" type="month" required /></label>
-        <button id="btnRefresh" class="btn">刷新</button>
-      </div>
-    </header>
-    <section class="tab-panel active" data-panel="dashboard">
-      <div id="dashboardTiles" class="grid tiles"></div>
-      <div class="card">
-        <div class="card-head trend-head"><h2>可结算商品佣金趋势</h2><label>订单原币 <select id="trendCurrency" class="input"><option value="USD">USD</option></select></label></div>
-        <div id="trendChart" class="chart-box table-wrap"></div>
-        <p id="trendStatus" class="card-sub" aria-live="polite" hidden></p>
-      </div>
-      <div class="card">
-        <div class="card-head"><h2>销售佣金</h2></div>
-        <div class="table-wrap"><table id="dashboardStaff"></table></div>
-      </div>
-    </section>
+    <header class="topbar"><div><h1 id="pageTitle">总览</h1><p class="page-sub">发货计提与售后退款冲减统一核算，不代表实际应付或付款</p></div>
+      <div class="topbar-actions"><label id="periodPicker" class="period-picker"><span id="periodLabel">计提／冲减月</span><input id="globalPeriod" type="month" /></label>
+        <button id="btnRefresh" class="btn"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 5.3M20 4v7h-7"/></svg>同步所选月</button>
+        <button id="btnSyncAll" class="btn">同步全部历史</button></div></header>
+    <div class="content">
+      <section class="tab-panel active" data-panel="dashboard">
+        <div id="dashboardTiles" class="tiles"></div>
+        <div class="card"><div class="card-head"><div><h2>销售计提汇总</h2><p class="card-sub">当前月份 · 按销售与原币汇总发货计提、退款冲减和净计提</p></div></div>
+          <p id="dashboardFreshness" class="card-sub" hidden></p><div class="table-wrap"><table id="dashboardStaff"></table></div></div>
+        <div class="card"><h2>当前核算口径</h2><p class="card-sub">仅统计有效 OP 订单型 CI；CI 创建月形成发货计提，Credit Note 创建月形成退款冲减。普通 Invoice、PI、订单付款状态、汇率及支付批次不参与计算。</p></div>
+      </section>
 
-    <section class="tab-panel" data-panel="settlements">
-      <div class="card">
-        <div class="toolbar">
-          <select id="settlementStaff" class="input" aria-label="销售"><option value="">全部销售</option></select>
-          <span id="settlementCount" class="muted toolbar-note"></span>
-          <button id="exportMonthly" class="btn" data-action="export-period" disabled>导出 Excel</button>
-        </div>
-        <p id="settlementFreshness" class="card-sub" aria-live="polite" hidden></p>
-        <div class="table-wrap"><table id="settlementsTable"></table></div>
-      </div>
-    </section>
+      <section class="tab-panel" data-panel="accruals">
+        <div class="card"><div class="card-head"><div><h2>发票佣金计提 <span id="accrualCount" class="count"></span></h2><p class="card-sub">每张 CI 的正向计提与每笔退款的负向调整分别保留，可追溯到商品行</p></div><button class="btn btn-primary" data-action="export-period">导出 Excel</button></div>
+          <div class="filters"><select id="accrualStaff" class="input"><option value="">全部销售</option></select>
+            <select id="accrualKind" class="input"><option value="">全部记录</option><option value="ci">CI 发货计提</option><option value="refund">退款与签约费冲回</option></select>
+            <span id="accrualFreshness" class="filter-result"></span></div>
+          <div class="table-wrap"><table id="accrualsTable"></table></div>
+          <div class="card-foot"><span id="accrualPage" class="muted"></span><div class="pager"><button class="btn btn-mini" data-action="accruals-prev">上一页</button><button class="btn btn-mini" data-action="accruals-next">下一页</button></div></div></div>
+      </section>
 
-    <section class="tab-panel" data-panel="accruals">
-      <div class="card">
-        <div class="toolbar">
-          <select id="accrualStaff" class="input" aria-label="销售"><option value="">全部销售</option></select>
-          <span id="accrualCount" class="muted toolbar-note" aria-live="polite"></span>
-        </div>
-        <div class="table-wrap"><table id="accrualsTable"></table></div>
-        <div class="pager">
-          <button class="btn btn-mini" data-action="accruals-prev" disabled>上一页</button>
-          <span id="accrualPage"></span>
-          <button class="btn btn-mini" data-action="accruals-next" disabled>下一页</button>
-        </div>
-      </div>
-    </section>
+      <section class="tab-panel" data-panel="exceptions">
+        <div class="card"><div class="card-head"><div><h2>异常中心 <span id="exceptionsCount" class="count"></span></h2><p class="card-sub">缺少原 CI、销售、费率或唯一商品匹配时停止自动计算，不静默估算</p></div></div>
+          <div class="filters"><select id="exceptionType" class="input"><option value="">全部来源</option><option value="ci">CI 计提</option><option value="refund">退款冲减</option></select>
+            <input id="exceptionSearch" class="input search-input" placeholder="订单号 / CI / Credit Note" /><button class="btn" data-action="load-exceptions">查询</button></div>
+          <p id="exceptionFreshness" class="card-sub" hidden></p><div class="table-wrap"><table id="exceptionsTable"></table></div>
+          <div class="card-foot"><span id="exceptionsPage" class="muted"></span><div class="pager"><button class="btn btn-mini" data-action="exceptions-prev">上一页</button><button class="btn btn-mini" data-action="exceptions-next">下一页</button></div></div></div>
+      </section>
 
-    <section class="tab-panel" data-panel="orders">
-      <div class="card">
-        <div class="toolbar">
-          <input id="orderSearch" class="input wide" placeholder="搜索订单号" aria-label="搜索订单" />
-          <select id="orderKind" class="input" aria-label="订单类型"><option value="">全部类型</option><option value="first">首包</option><option value="reorder">Reorder</option></select>
-          <select id="orderStaff" class="input" aria-label="销售"><option value="">全部销售</option></select>
-          <button class="btn" data-action="load-orders">查询</button>
-          <span id="ordersCount" class="muted toolbar-note"></span>
+      <section class="tab-panel" data-panel="rules">
+        <div class="card"><div class="card-head"><div><h2>销售与 SKU 规则</h2><p class="card-sub">费率按原订单日期选历史版本；SKU 与退款别名变更保留审计记录</p></div><button class="btn btn-primary" data-action="new-staff-rule">新增人员费率</button></div>
+          <div class="rule-tabs"><button class="active" data-rule-tab="staff">人员费率</button><button data-rule-tab="skus">SKU 分类</button><button data-rule-tab="kits">首包组合</button><button data-rule-tab="aliases">退款 SKU 别名</button></div>
+          <div id="ruleStaff"><div class="table-wrap"><table id="staffRulesTable"></table></div></div>
+          <div id="ruleSkus" class="hidden"><div class="table-wrap"><table id="skuRulesTable"></table></div></div>
+          <div id="ruleKits" class="hidden"><div id="kitRules"></div></div>
+          <div id="ruleAliases" class="hidden"><form id="aliasForm" class="form-grid alias-form">
+            <label>退款旧 SKU<input name="refund_sku" class="input" required placeholder="例如 10110022" /></label>
+            <label>CRM 商品 SKU<input name="crm_sku" class="input" required placeholder="例如 S200M1XNAH" /></label>
+            <label class="span-2">依据／备注<input name="note" class="input" placeholder="商品标题、原 CI 或复核依据" /></label>
+            <div class="form-actions span-2"><button class="btn btn-primary" type="submit">保存别名</button></div></form>
+            <div class="table-wrap"><table id="aliasRulesTable"></table></div></div>
         </div>
-        <div class="table-wrap"><table id="ordersTable"></table></div>
-        <div class="pager"><button class="btn btn-mini" data-action="orders-prev">上一页</button><span id="ordersPage" class="muted"></span><button class="btn btn-mini" data-action="orders-next">下一页</button></div>
-      </div>
-    </section>
-
-    <section class="tab-panel" data-panel="exceptions">
-      <div class="card">
-        <div class="toolbar"><input id="exceptionSearch" class="input wide" placeholder="搜索订单号" aria-label="搜索异常订单" /><select id="exceptionType" class="input" aria-label="异常分类"><option value="">全部分类</option><option value="order">订单与商品</option><option value="rules">人员与结算规则</option><option value="payments">回款待核对</option><option value="refunds">退款与调整</option></select><button class="btn" data-action="load-exceptions">查询</button><span id="exceptionsCount" class="muted toolbar-note"></span></div>
-        <p id="exceptionFreshness" class="card-sub" aria-live="polite" hidden></p>
-        <div class="table-wrap"><table id="exceptionsTable"></table></div>
-        <div class="pager"><button class="btn btn-mini" data-action="exceptions-prev">上一页</button><span id="exceptionsPage" class="muted"></span><button class="btn btn-mini" data-action="exceptions-next">下一页</button></div>
-      </div>
-    </section>
-
-    <section class="tab-panel" data-panel="rules">
-      <div class="subtabs">
-        <button class="subtab active" data-rule-tab="staff">人员费率</button>
-        <button class="subtab" data-rule-tab="fx">月度汇率</button>
-      </div>
-      <div id="ruleStaff" class="rule-panel">
-        <div class="card"><div class="toolbar"><button class="btn btn-primary" data-action="new-staff-rule">新增费率</button></div><div class="table-wrap"><table id="staffRulesTable"></table></div></div>
-      </div>
-      <div id="ruleFx" class="rule-panel hidden">
-        <div class="card"><div class="card-head"><h2>录入汇率</h2></div>
-          <form id="fxForm" class="form-grid compact-form">
-            <label>适用结算月<input name="period" class="input" type="month" required /></label>
-            <label>币种<input name="currency" class="input" list="fxCurrencies" pattern="[A-Za-z]{3}" maxlength="3" required placeholder="三位币种代码" /><datalist id="fxCurrencies"><option value="USD"><option value="EUR"><option value="GBP"></datalist></label>
-            <label>100 外币折 CNY<input name="quote_cny" class="input" type="number" step="0.0001" min="0.0001" required placeholder="如 784.51" /></label>
-            <label title="结算月上月最后一个工作日">汇率日期<input name="rate_date" class="input" type="date" required /></label>
-            <label class="span-2">来源<input name="source_name" class="input" value="中国银行外汇牌价" required /></label>
-            <div class="form-actions"><button class="btn btn-primary" type="submit">保存汇率</button></div>
-          </form>
-        </div>
-        <div class="card"><div class="card-head"><h2>汇率记录</h2></div><div class="table-wrap"><table id="fxTable"></table></div></div>
-      </div>
-    </section>
+      </section>
+    </div>
   </main>
-
-  <div id="drawerOverlay" class="drawer-overlay hidden" data-action="close-drawer"></div>
-  <aside id="detailDrawer" class="drawer hidden" aria-label="详情">
-    <div class="drawer-head"><h2 id="drawerTitle">详情</h2><button class="icon-btn" data-action="close-drawer" aria-label="关闭">×</button></div>
-    <div id="drawerBody" class="drawer-body"></div>
-  </aside>
-  <div id="toast" class="toast hidden"></div>
-  <script src="/app.js"></script>
+</div>
+<div id="drawerOverlay" class="drawer-overlay hidden"></div><aside id="detailDrawer" class="drawer hidden" aria-label="计提详情"><div class="drawer-head"><h2 id="drawerTitle"></h2><button class="icon-btn" data-action="close-drawer">×</button></div><div id="drawerBody" class="drawer-body"></div></aside>
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
 </body>
 </html>

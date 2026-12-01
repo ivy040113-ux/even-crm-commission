@@ -1,6 +1,6 @@
-// Shared commission policy for both CI accruals and cash-based settlements.
-// Financial inputs stay in their source currency until the settlement FX step.
-export const COMMISSION_ENGINE_POLICY = "order-line-staff-ci-accrual-v1";
+// Shared commission policy for CI accruals and their refund adjustments.
+// Amounts remain in the original CI currency; no payment or FX conversion is applied.
+export const COMMISSION_ENGINE_POLICY = "op-ci-created-month-accrual-v2";
 
 const round = (value, digits = 6) => Math.round((value + 1e-9) * 10 ** digits) / 10 ** digits;
 
@@ -41,6 +41,5 @@ export function calculateCommissionTerms({base, orderKind, rule, includeSigningF
     productCommission: base === null || base === undefined || rate === null ? null : round(base * rate),
     signingFee: base === null || base === undefined ? null : includeSigningFee ? rule?.signing_fee || 0 : 0,
     signingCurrency: rule?.signing_fee_currency,
-    settlementCurrency: rule?.settlement_currency,
   };
 }
