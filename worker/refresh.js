@@ -1,8 +1,9 @@
 import { currentMonth, monthCheck, relativeMonth } from "./crm.js";
 import { calculateAccruals, invoicePage } from "./accruals.js";
 import { calculateRefunds } from "./refunds.js";
-import { completeInvoiceMonth, serializeEntries } from "./ledger.js";
+import { completeInvoiceMonth, oldStarterKitData, serializeEntries } from "./ledger.js";
 import { one, run, statement } from "./rules.js";
+import { KIT_POLICY } from "./starter-kit.js";
 
 const pageSize = 100;
 const leaseMs = 120_000;
@@ -12,9 +13,10 @@ export const defaultPeriod = () => relativeMonth(currentMonth(), -1);
 export async function refreshInfo(db, period) {
   monthCheck(period);
   const row = await one(db, `SELECT refreshed_at,run_id,offset,completed_revision,
-    (SELECT COALESCE(MAX(id),0) FROM audit) revision FROM invoice_refresh WHERE period=?`, period);
+    (SELECT COALESCE(MAX(id),0) FROM audit) revision,
+    ${oldStarterKitData} AS kit_stale FROM invoice_refresh WHERE period=?`, KIT_POLICY, period);
   const ready = !!row?.refreshed_at;
-  const stale = !ready || !!row.run_id || row.completed_revision !== row.revision || row.refreshed_at < Date.now() - maxAge;
+  const stale = !ready || !!row.run_id || !!row.kit_stale || row.completed_revision !== row.revision || row.refreshed_at < Date.now() - maxAge;
   const phase = row?.run_id ? (row.offset < 0 ? "refunds" : "invoices") : null;
   const preview = !ready && (phase === "refunds" || (row?.offset || 0) > 0);
   return {period, ready, stale, phase, preview, refreshed_at: row?.refreshed_at || null, scanned: Math.max(0, row?.offset || 0)};
@@ -31,8 +33,8 @@ export async function refreshPeriod(crm, db, period, force = false) {
       run_revision=revision,lease_until=?
     FROM (SELECT COALESCE(MAX(id),0) revision FROM audit)
     WHERE period=? AND lease_until<=?
-      AND (run_id IS NOT NULL OR refreshed_at IS NULL OR completed_revision<>revision OR refreshed_at<=? OR ?=1)
-    RETURNING run_id,offset`, runId, lease, period, now, now - maxAge, Number(force));
+      AND (run_id IS NOT NULL OR refreshed_at IS NULL OR completed_revision<>revision OR refreshed_at<=? OR ?=1 OR ${oldStarterKitData})
+    RETURNING run_id,offset`, runId, lease, period, now, now - maxAge, Number(force), KIT_POLICY);
   if (!state) return refreshInfo(db, period);
 
   try {

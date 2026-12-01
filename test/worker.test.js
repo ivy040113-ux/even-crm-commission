@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { strFromU8, unzipSync } from "fflate";
 import worker from "../dist/server/index.js";
-import { checkStarterKit, starterKitTemplates } from "../worker/starter-kit.js";
+import { checkStarterKit, KIT_POLICY, starterKitReviewApproved, starterKitTemplates } from "../worker/starter-kit.js";
 
 function sqlite() {
   const db = new DatabaseSync(":memory:");
@@ -58,7 +58,8 @@ function fixture() {
       {_id: "rd2", order_no: ref("no-ci"), lookup_1e244ada11f: ref("cn2"), sku: "10110022", description: "无原CI", qty: 1, unit_price: 50, refund_amount: 50, _createdAt: ms(12, 6)},
     ],
   };
-  const kit = starterKitTemplates().templates["4+6"];
+  const {brochure, templates} = starterKitTemplates();
+  const kit = {...templates["4+6"], [brochure.skus[0]]: brochure.quantity};
   let index = 0;
   for (const [sku, qty] of Object.entries(kit)) {
     if (!qty) continue;
@@ -205,6 +206,12 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
       {headers: {"oai-authenticated-user-id": "owner-test"}}), env);
     assert.equal(earlyExport.status, 409);
     await refresh("2026-11");
+    env.DB.prepare(`UPDATE invoice_commission_entry SET data=json_remove(data,'$.kit_policy'),
+      issues='["首包配置待复核"]', signing_fee=NULL WHERE period='2026-11' AND order_kind='first'`).bind().run();
+    assert.equal((await get("/api/finance/status?period=2026-11")).stale, true);
+    assert.equal((await get("/api/finance/trend?period=2026-11")).months.at(-1).recheck, true);
+    await refresh("2026-11");
+    assert.equal((await get("/api/finance/trend?period=2026-11")).months.at(-1).recheck, false);
     const novemberOverview = await get("/api/finance/overview?period=2026-11");
     assert.equal(novemberOverview.ci_count, 3, "未完全发货的 CI 和未知销售不参与计提");
     const usd = novemberOverview.staff.find(row => row.currency === "USD");
@@ -218,6 +225,7 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     assert.equal(first1.period, "2026-11");
     assert.equal(first1.commission_amount, 10, JSON.stringify(first1));
     assert.equal(first1.signing_fee, 500);
+    assert.equal(first1.data.kit_policy, KIT_POLICY);
     assert.equal(first2.signing_fee, 0);
     assert.equal(reorder.commission_amount, 39.045);
     assert.equal(missingStaff.commission_amount, null);
@@ -314,21 +322,34 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test("首包英文和法文折页分别校验，4+6 与 4+11+1 数量明确", () => {
+test("两种首包套餐均允许英法折页任选一件，旧复核按相同订单数量保留", () => {
   const config = starterKitTemplates();
-  assert.equal(config.templates["4+6"]["30510131"], 1);
-  assert.equal(config.templates["4+6"]["30510134"], 1);
+  assert.deepEqual(config.brochure, {skus: ["30510131", "30510134"], quantity: 1});
   assert.equal(config.templates["4+6"]["99990006"], 6);
   assert.equal(config.templates["4+6"]["99990003"], 0);
   assert.equal(config.templates["4+11+1"]["99990006"], 11);
   assert.equal(config.templates["4+11+1"]["99990003"], 1);
-  const lines = Object.entries(config.templates["4+6"]).filter(([, qty]) => qty).map(([sku, qty]) => ({sku, qty}));
-  const check = checkStarterKit("option_5d714f6578e", lines);
-  assert.equal(check.code, null);
-  const missingFrench = lines.map(line => line.sku === "30510134" ? {...line, qty: 0} : line);
-  const difference = checkStarterKit("option_5d714f6578e", missingFrench);
-  assert.equal(difference.code, "kit_review");
-  assert.ok(difference.differences.some(row => row.sku === "30510134" && row.expected === 1 && row.actual === 0));
+  const [english, french] = config.brochure.skus;
+  for (const [option, template] of Object.entries(config.templates)) {
+    const channel = "option_5d714f6578e";
+    const base = Object.entries(template).map(([sku, qty]) => ({sku, qty}));
+    for (const sku of [english, french]) {
+      assert.deepEqual(checkStarterKit(channel, [...base, {sku, qty: 1}]), {option, differences: [], code: null});
+    }
+    for (const extra of [[], [{sku: english, qty: 1}, {sku: french, qty: 1}], [{sku: english, qty: 2}]]) {
+      const check = checkStarterKit(channel, [...base, ...extra]);
+      assert.equal(check.code, "kit_review");
+      assert.deepEqual(check.differences, [{sku: `${english} / ${french}`, expected: 1, actual: extra.length ? 2 : 0}]);
+    }
+    const adjusted = base.map(line => line.sku === "B210K1OXXX" ? {...line, qty: 1} : line);
+    const lines = [...adjusted, {sku: english, qty: 1}];
+    const check = checkStarterKit(channel, lines);
+    assert.deepEqual(check.differences, [{sku: "B210K1OXXX", expected: 2, actual: 1}]);
+    const review = {decision: "approved", kit_policy: "starter-kit-scope-v2",
+      kit_check: JSON.stringify({option, differences: [{sku: french, expected: 1, actual: 0}, ...check.differences], code: "kit_review"})};
+    assert.equal(starterKitReviewApproved(check, review, lines), true);
+    assert.equal(starterKitReviewApproved(check, review, [...adjusted, {sku: french, qty: 1}]), false);
+  }
 });
 
 test("迁移清单完整，新增台账迁移可重复执行", () => {

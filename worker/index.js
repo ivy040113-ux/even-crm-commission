@@ -5,7 +5,7 @@ import { AppError, configured, currentMonth, makeCRM, monthCheck, relativeMonth 
 import { configuredPeople, one, rules, saveRefundAlias, saveReview, saveSkuRule, saveStaffRule, staffRuleHistory } from "./rules.js";
 import { commissionDetail, entriesForPeriod, listEntries, listExceptions, monthlyTrend, overview } from "./ledger.js";
 import { defaultPeriod, refreshInfo, refreshPeriod } from "./refresh.js";
-import { starterKitTemplates } from "./starter-kit.js";
+import { KIT_POLICY, starterKitTemplates } from "./starter-kit.js";
 import { accrualWorkbook } from "./excel.js";
 
 const response = (data, status = 200) => Response.json(data, {status, headers: {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}});
@@ -127,8 +127,9 @@ export default {
         const orderId = decodeURIComponent(path.slice("/api/finance/orders/".length, -"/review".length));
         const entry = await one(env.DB, `SELECT data FROM invoice_commission_entry
           WHERE entry_id=? AND order_id=? AND entry_kind='ci' AND issues LIKE '%首包配置待复核%'`, String(body.entry_id || ""), orderId);
-        if (!entry) throw new AppError("首包情况已变化，请刷新后复核", 409);
-        return response(await saveReview(env.DB, user, {...body, order_id: orderId, kit_check: JSON.parse(entry.data).kit_check}));
+        const detail = entry ? JSON.parse(entry.data) : null;
+        if (detail?.kit_policy !== KIT_POLICY) throw new AppError("请刷新月份数据后再复核首包", 409);
+        return response(await saveReview(env.DB, user, {...body, order_id: orderId, kit_check: detail.kit_check}));
       }
       return response({error: "接口不存在或已随旧结算链路移除"}, 404);
     } catch (error) {

@@ -307,8 +307,10 @@ async function saveSku(index) {
 }
 async function loadKits() {
   const data = await api("/api/finance/rules/kits");
+  const renderRow = ([sku, qty]) => `<tr><td>${esc(sku)}</td><td class="num">${fmt(qty, 0)}</td></tr>`;
+  const alternative = [data.brochure.skus.join(" / ") + "（任选）", data.brochure.quantity];
   $("#kitRules").innerHTML = `<div class="kit-grid">
-    ${Object.entries(data.templates).map(([name, skus]) => `<div class="drawer-section"><h3>${esc(name)}</h3><div class="table-wrap"><table><thead><tr><th>SKU</th><th class="num">数量</th></tr></thead><tbody>${Object.entries(skus).map(([sku, qty]) => `<tr><td>${esc(sku)}</td><td class="num">${fmt(qty, 0)}</td></tr>`).join("")}</tbody></table></div></div>`).join("")}</div>`;
+    ${Object.entries(data.templates).map(([name, skus]) => `<div class="drawer-section"><h3>${esc(name)}</h3><div class="table-wrap"><table><thead><tr><th>SKU</th><th class="num">数量</th></tr></thead><tbody>${Object.entries(skus).map(renderRow).join("")}${renderRow(alternative)}</tbody></table></div></div>`).join("")}</div>`;
 }
 async function loadAliases() {
   const data = await api("/api/finance/rules/refund-aliases");

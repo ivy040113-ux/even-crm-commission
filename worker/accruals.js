@@ -1,6 +1,6 @@
 import { chinaDate, condition, dateMs, monthCheck, monthFilter, number, reference, references } from "./crm.js";
 import { calculateCommissionTerms, isCommissionableLine, orderKindFor, ruleAtOrderDate } from "./commission-engine.js";
-import { checkStarterKit, starterKitReviewApproved } from "./starter-kit.js";
+import { checkStarterKit, KIT_POLICY, starterKitReviewApproved } from "./starter-kit.js";
 import { classify, orderRuleSnapshots, reviewsForOrders, round, rules, saveOrderRuleSnapshots } from "./rules.js";
 import { ciEntriesForOrders } from "./ledger.js";
 
@@ -146,7 +146,7 @@ export async function calculateAccruals(crm, db, input) {
       const whole = (linesByOrder.get(orderId) || []).map(line => ({sku: skuOf(line), qty: number(line.lineitem_quantity)}));
       kitCheck = checkStarterKit(order.customer_type, whole);
       const review = kitCheck?.code ? reviews.get(`${orderId}:${kitCheck.code}`) : null;
-      if (kitCheck?.code && !starterKitReviewApproved(kitCheck, review)) issues.push("首包配置待复核");
+      if (kitCheck?.code && !starterKitReviewApproved(kitCheck, review, whole)) issues.push("首包配置待复核");
     }
     const historicalRule = snapshots.get(`${orderId}:${staffId}`);
     const selectedRule = historicalRule || ruleAtOrderDate(staff, orderDate);
@@ -163,7 +163,7 @@ export async function calculateAccruals(crm, db, input) {
       rule_version: selectedRule?.version_id || null, issues,
       commission_rule: blocked || historicalRule ? null : selectedRule,
       data: {attribution: "ci_store", store_name: existing?.data.store_name || store?.client_name || "", store_id: storeIds[0],
-        shipped_at: shipment.shippedAt, kit_check: kitCheck, signing_amount: selectedRule?.signing_fee || 0,
+        shipped_at: shipment.shippedAt, kit_check: kitCheck, kit_policy: orderKind === "first" ? KIT_POLICY : null, signing_amount: selectedRule?.signing_fee || 0,
         lines: shipment.rows.map(({linked, known, verifiedShipment, shipmentConflict, ...line}) => line)},
     });
   }

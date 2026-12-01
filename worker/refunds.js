@@ -2,6 +2,7 @@ import { chinaDate, dateMs, monthCheck, monthFilter, number, reference, referenc
 import { calculateAccruals } from "./accruals.js";
 import { ciEntriesForOrders } from "./ledger.js";
 import { round, rules } from "./rules.js";
+import { KIT_POLICY } from "./starter-kit.js";
 
 const validStatuses = new Set(["active", "used", "option_active"]);
 const excludedSKUs = new Set(["SHIPPING", "VAT", "TAX"]);
@@ -39,7 +40,7 @@ function refundRow(detail, note, order, period, issue = "") {
     order_name: order?.name, ci_id: null, ci_no: null, staff_id: "unassigned", staff_name: null, order_kind: null,
     order_date: dateMs(order?.created_time), currency: note.currency_code || null, base_amount: null, rate: null,
     commission_amount: null, signing_fee: null, signing_currency: null, rule_version: null, issues: issue ? [issue] : [],
-    data: {cn_no: note.cn_no, credit_note_id: noteId, credit_note_status: note.status, refund_sku: detail?.sku,
+    data: {kit_policy: KIT_POLICY, cn_no: note.cn_no, credit_note_id: noteId, credit_note_status: note.status, refund_sku: detail?.sku,
       refund_description: detail?.description, refund_qty: number(detail?.qty), refund_amount: number(detail?.refund_amount)},
   };
 }
