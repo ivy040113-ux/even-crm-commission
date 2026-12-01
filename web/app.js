@@ -198,7 +198,7 @@ function openEntry(id) {
     ["创建时间", dateTime(row.occurred_at)], ["发货日期", dateTime(row.data.shipped_at)], ["门店", row.data.store_name || "—"], ["原订单日期", dateTime(row.order_date)], ["原币", row.currency || "—"],
     ["计提基数", money(row.base_amount, row.currency)], ["费率", row.rate === null ? "—" : `${fmt(row.rate * 100)}%`],
     ["商品佣金", money(row.commission_amount, row.currency)], ["签约费", row.signing_fee ? money(row.signing_fee, row.signing_currency) : "—"],
-    ["规则版本", row.rule_version || "—"]].map(([label, value]) => `<div class="info-item"><label>${esc(label)}</label><div>${esc(value)}</div></div>`).join("");
+  ].map(([label, value]) => `<div class="info-item"><label>${esc(label)}</label><div>${esc(value)}</div></div>`).join("");
   const lines = (row.data.lines || []).map(line => `<tr><td>${esc(line.sku || "—")}<div class="tiny">${esc(line.title || "")}</div></td>
     <td class="num">${fmt(line.order_qty)}</td><td class="num">${fmt(line.qty)}</td><td class="num">${fmt(line.price)}</td>
     <td class="num">${fmt(line.discount)}</td><td class="num">${money(line.amount, row.currency)}</td>
