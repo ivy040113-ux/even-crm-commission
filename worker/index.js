@@ -2,13 +2,14 @@ import assets from "site-assets";
 import brandLogo from "../web/even-realities.png";
 import brandIcon from "../web/even-realities-icon.png";
 import { AppError, configured, currentMonth, makeCRM, monthCheck, relativeMonth } from "./crm.js";
-import { configuredPeople, one, rules, saveRefundAlias, saveReview, saveSkuRule, saveStaffRule, staffRuleHistory } from "./rules.js";
+import { all, configuredPeople, one, rules, saveRefundAlias, saveReview, saveSkuRule, saveStaffRule, staffRuleHistory } from "./rules.js";
 import { commissionDetail, entriesForPeriod, listEntries, listExceptions, monthlyTrend, overview } from "./ledger.js";
 import { advanceFinanceSync, defaultPeriod, refreshInfo, refreshPeriod, requestMonth } from "./refresh.js";
 import { KIT_POLICY, starterKitTemplates } from "./starter-kit.js";
 import { accrualWorkbook } from "./excel.js";
+import { listAccounts, login, logout, saveAccount, sessionAccount, sessionCookie, systemEvent } from "./accounts.js";
 
-const response = (data, status = 200) => Response.json(data, {status, headers: {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}});
+const response = (data, status = 200, headers = {}) => Response.json(data, {status, headers: {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", ...headers}});
 const page = url => Math.max(1, Math.min(10000, Number.parseInt(url.searchParams.get("page"), 10) || 1));
 const periodOf = url => {
   const value = url.searchParams.get("period") || defaultPeriod();
@@ -17,6 +18,8 @@ const periodOf = url => {
 };
 const staticFiles = {
   "/": {body: assets["index.html"], type: "text/html; charset=utf-8"},
+  "/login": {body: assets["login.html"], type: "text/html; charset=utf-8"},
+  "/login.js": {body: assets["login.js"], type: "application/javascript; charset=utf-8"},
   "/app.js": {body: assets["app.js"], type: "application/javascript; charset=utf-8"},
   "/styles.css": {body: assets["styles.css"], type: "text/css; charset=utf-8"},
   "/even-realities.png": {body: brandLogo, type: "image/png"},
@@ -50,6 +53,13 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname, method = request.method;
     if (method === "GET" && path === "/healthz") return readiness(env);
+    if (method === "GET" && path === "/") {
+      try {
+        return serveAsset(env.DB && await sessionAccount(env.DB, request) ? "/" : "/login");
+      } catch {
+        return response({error: "账号服务暂不可用，请稍后重试"}, 503);
+      }
+    }
     if (method === "GET" && Object.hasOwn(staticFiles, path)) return serveAsset(path);
     // This shared update operation is protected by the owner-only Sites dispatch boundary.
     // The platform validates service callers before forwarding the request.
@@ -62,25 +72,51 @@ export default {
       try {
         const urlPeriod = url.searchParams.get("initialize");
         const crm = makeCRM(env);
+        let progress;
         if (urlPeriod) {
           if (![currentMonth(), defaultPeriod()].includes(urlPeriod)) throw new AppError("仅可初始化当前或上一个月份", 400);
-          return response(await refreshPeriod(crm, env.DB, urlPeriod, true));
-        }
-        return response(await advanceFinanceSync(crm, env.DB));
+          progress = await refreshPeriod(crm, env.DB, urlPeriod, true);
+        } else progress = await advanceFinanceSync(crm, env.DB);
+        if (progress.period) await systemEvent(env.DB, "scheduled_sync", null, progress.period, progress.phase || "complete");
+        return response(progress);
       } catch (error) {
         console.error("Automatic finance sync failed", error instanceof AppError ? error.status : error?.name);
+        await systemEvent(env.DB, "scheduled_sync", null, null, error instanceof AppError ? error.message : "error");
         return response({error: error instanceof AppError ? error.message : "自动更新失败，稍后重试"}, error instanceof AppError ? error.status : 500);
       }
     }
     if (!path.startsWith("/api/")) return response({error: "页面不存在"}, 404);
-    const authenticated = request.headers.get("oai-authenticated-user-id");
-    if (!authenticated) return response({error: "请通过 Sites 登录后访问"}, 401);
-    const user = request.headers.get("oai-authenticated-user-email") || authenticated;
+    let user = null;
     try {
       const mutating = method === "POST", origin = request.headers.get("Origin");
       if (mutating && origin && origin !== url.origin) return response({error: "请求来源无效"}, 403);
       if (!mutating && method !== "GET") return response({error: "请求方法不可用"}, 405);
       if (!env.DB) throw new AppError("站点云数据库尚未绑定", 503);
+      if (path === "/api/auth/login" && mutating) {
+        if (origin !== url.origin) return response({error: "请求来源无效"}, 403);
+        const result = await login(env, request, await request.json());
+        return response({user: result.user}, 200, {"Set-Cookie": result.cookie});
+      }
+      const account = await sessionAccount(env.DB, request);
+      if (!account) return response({error: "请登录后访问"}, 401);
+      user = account.email;
+      if (path === "/api/auth/session" && method === "GET") return response({user: account});
+      if (path === "/api/auth/logout" && mutating) {
+        await logout(env.DB, request);
+        return response({ok: true}, 200, {"Set-Cookie": sessionCookie()});
+      }
+      if ((path.startsWith("/api/admin/") || path === "/api/finance/audit") && account.role !== "admin") {
+        return response({error: "需要全局管理员权限"}, 403);
+      }
+      if (path === "/api/admin/accounts") {
+        if (method === "GET") return response({items: await listAccounts(env.DB)});
+        return response(await saveAccount(env, user, await request.json()));
+      }
+      if (path === "/api/admin/logs" && method === "GET") {
+        const p = page(url);
+        const rows = await all(env.DB, "SELECT * FROM system_event ORDER BY id DESC LIMIT 51 OFFSET ?", (p - 1) * 50);
+        return response({items: rows.slice(0, 50), has_more: rows.length > 50});
+      }
       const crm = makeCRM(env, {fresh: mutating && path !== "/api/finance/refresh"});
       if (path === "/api/health" && method === "GET") return response({ok: true, has_credentials: configured(env), source: "飞书 CRM API", model: "invoice-accrual-only"});
       if (path === "/api/finance/meta" && method === "GET") {
@@ -93,8 +129,9 @@ export default {
         const period = periodOf(url), progress = await refreshInfo(env.DB, period);
         if (ctx && progress.stale && !progress.busy && period <= currentMonth()) {
           await requestMonth(env.DB, period);
-          ctx.waitUntil(refreshPeriod(crm, env.DB, period).catch(error => {
+          ctx.waitUntil(refreshPeriod(crm, env.DB, period).catch(async error => {
             console.error("Background finance sync failed", period, error instanceof AppError ? error.status : error?.name);
+            await systemEvent(env.DB, "background_sync", user, period, error instanceof AppError ? error.message : "error");
           }));
         }
         return response(progress);
@@ -102,7 +139,9 @@ export default {
       if (path === "/api/finance/refresh" && method === "POST") {
         const body = await request.json();
         const refreshCRM = body.force === true ? makeCRM(env, {fresh: true}) : crm;
-        return response(await refreshPeriod(refreshCRM, env.DB, body.period || defaultPeriod(), body.force === true));
+        const progress = await refreshPeriod(refreshCRM, env.DB, body.period || defaultPeriod(), body.force === true);
+        if (body.force === true) await systemEvent(env.DB, "manual_sync", user, progress.period, progress.phase || "complete");
+        return response(progress);
       }
       if (path === "/api/finance/overview" && method === "GET") {
         const period = periodOf(url), refreshed = await refreshInfo(env.DB, period);
@@ -145,8 +184,9 @@ export default {
         return response({items: Object.entries(data.refundAliases).flatMap(([refund_sku, values]) => values.map(crm_sku => ({refund_sku, crm_sku})))});
       }
       if (path === "/api/finance/audit" && method === "GET") {
-        const rows = await env.DB.prepare("SELECT * FROM audit ORDER BY id DESC LIMIT 100").all();
-        return response({items: rows.results});
+        const p = page(url);
+        const rows = await all(env.DB, "SELECT * FROM audit ORDER BY id DESC LIMIT 51 OFFSET ?", (p - 1) * 50);
+        return response({items: rows.slice(0, 50), has_more: rows.length > 50});
       }
 
       const body = method === "POST" ? await request.json() : null;
@@ -163,9 +203,13 @@ export default {
       }
       return response({error: "接口不存在或已随旧结算链路移除"}, 404);
     } catch (error) {
-      if (error instanceof AppError) return response({error: error.message}, error.status);
+      if (error instanceof AppError) {
+        if (error.status >= 500 && env.DB) await systemEvent(env.DB, "request_error", user, path, error.message);
+        return response({error: error.message}, error.status);
+      }
       if (error instanceof SyntaxError || error instanceof URIError) return response({error: "请求参数格式有误"}, 400);
       console.error("CRM commission request failed", method, path, error?.name);
+      if (env.DB) await systemEvent(env.DB, "request_error", user, path, "error");
       return response({error: "系统处理失败，请稍后重试"}, 500);
     }
   },

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac, pbkdf2Sync } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -8,7 +9,7 @@ import { checkStarterKit, KIT_POLICY, starterKitReviewApproved, starterKitTempla
 
 function sqlite() {
   const db = new DatabaseSync(":memory:");
-  for (const file of ["0000_commission", "0001_live_previews", "0002_staff_visibility", "0003_order_commission_rule", "0004_unified_commission_ledger", "0005_invoice_accrual_only", "0006_monthly_ci_refresh"]) {
+  for (const file of ["0000_commission", "0001_live_previews", "0002_staff_visibility", "0003_order_commission_rule", "0004_unified_commission_ledger", "0005_invoice_accrual_only", "0006_monthly_ci_refresh", "0007_accounts"]) {
     db.exec(readFileSync(`drizzle/${file}.sql`, "utf8"));
   }
   return {
@@ -29,6 +30,56 @@ function sqlite() {
 }
 
 const ms = (month, day = 1) => Date.UTC(2026, month - 1, day, 12);
+const origin = "https://unit.invalid";
+const ownerEmail = "owner@example.test";
+const ownerPassword = "test-admin-passphrase";
+function accountEnvironment() {
+  const pepper = "test-only-password-pepper";
+  const salt = Buffer.alloc(16, 42);
+  const key = createHmac("sha256", pepper).update(ownerPassword).digest();
+  const hash = pbkdf2Sync(key, salt, 100_000, 32, "sha256");
+  return {DB: sqlite(), APP_ADMIN_EMAIL: ownerEmail, APP_PASSWORD_PEPPER: pepper, APP_ADMIN_PASSWORD_HASH: salt.toString("hex") + "." + hash.toString("hex")};
+}
+const signIn = (env, email, password) => worker.fetch(new Request(origin + "/api/auth/login", {
+  method: "POST", headers: {Origin: origin}, body: JSON.stringify({email, password}),
+}), env);
+
+test("系统账号登录、后台鉴权、权限限制及账号停用", async () => {
+  const env = accountEnvironment();
+  const guestPage = await worker.fetch(new Request(origin + "/#rules"), env);
+  assert.match(await guestPage.text(), /登录佣金系统/);
+  const guestApi = await worker.fetch(new Request(origin + "/api/finance/overview",
+    {headers: {"oai-authenticated-user-id": "old-sites-identity"}}), env);
+  assert.equal(guestApi.status, 401);
+  assert.equal((await signIn(env, ownerEmail, "not-the-right-password")).status, 401);
+  const admin = await signIn(env, ownerEmail, ownerPassword);
+  assert.equal(admin.status, 200);
+  assert.match(admin.headers.get("Set-Cookie"), /Secure; HttpOnly; SameSite=Lax/);
+  const adminCookie = admin.headers.get("Set-Cookie").split(";")[0];
+  assert.equal((await admin.json()).user.role, "admin");
+  const financeEmail = "finance@example.test", financePassword = "test-finance-passphrase";
+  const update = body => worker.fetch(new Request(origin + "/api/admin/accounts", {method: "POST",
+    headers: {Cookie: adminCookie, Origin: origin}, body: JSON.stringify(body)}), env);
+  assert.equal((await update({email: financeEmail, role: "finance", password: financePassword})).status, 200);
+  const finance = await signIn(env, financeEmail, financePassword);
+  assert.equal(finance.status, 200);
+  const financeCookie = finance.headers.get("Set-Cookie").split(";")[0];
+  const get = (path, cookie) => worker.fetch(new Request(origin + path, {headers: {Cookie: cookie}}), env);
+  assert.equal((await get("/api/finance/rules/kits", financeCookie)).status, 200);
+  for (const route of ["/api/admin/accounts", "/api/admin/logs", "/api/finance/audit"]) {
+    assert.equal((await get(route, financeCookie)).status, 403);
+    assert.equal((await get(route, adminCookie)).status, 200);
+  }
+  assert.equal((await update({email: ownerEmail, enabled: false})).status, 400);
+  assert.equal((await update({email: financeEmail, enabled: false})).status, 200);
+  assert.equal((await get("/api/auth/session", financeCookie)).status, 401);
+  const logs = await (await get("/api/admin/logs", adminCookie)).text();
+  assert.match(logs, /account_change/);
+  assert.doesNotMatch(logs, /passphrase|password_hash/);
+  const loggedOut = await worker.fetch(new Request(origin + "/api/auth/logout", {method: "POST", headers: {Cookie: adminCookie}}), env);
+  assert.equal(loggedOut.status, 200);
+  assert.equal((await get("/api/auth/session", adminCookie)).status, 401);
+});
 const ref = _id => ({_id});
 const output = data => Response.json({code: 0, data});
 const readValue = value => value && typeof value === "object" && !Array.isArray(value) ? value._id : value;
@@ -157,10 +208,17 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
   t.mock.method(Date, "now", () => now);
   const example = fixture(), originalFetch = globalThis.fetch;
   globalThis.fetch = dummyFetch(example);
-  const env = {DB: sqlite(), CRM_CLIENT_ID: "only-test-id", CRM_CLIENT_SECRET: "only-test-secret", CRM_NAMESPACE: "package_test1__c"};
+  const env = {...accountEnvironment(), CRM_CLIENT_ID: "only-test-id", CRM_CLIENT_SECRET: "only-test-secret", CRM_NAMESPACE: "package_test1__c"};
+  let cookie;
+  const authenticate = async () => {
+    const signedIn = await signIn(env, ownerEmail, ownerPassword);
+    assert.equal(signedIn.status, 200);
+    cookie = signedIn.headers.get("Set-Cookie").split(";")[0];
+  };
+  await authenticate();
   const call = async (path, body) => {
     const response = await worker.fetch(new Request(`https://unit.invalid${path}`, {method: body ? "POST" : "GET", body: body ? JSON.stringify(body) : undefined,
-      headers: {"oai-authenticated-user-id": "owner-test", "oai-authenticated-user-email": "owner@example.test"}}), env);
+      headers: {Cookie: cookie}}), env);
     return {response, data: await response.json()};
   };
   const get = async (path, body) => {
@@ -178,13 +236,13 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
   };
   try {
     const unauthenticated = await worker.fetch(new Request("https://unit.invalid/api/health"), env);
-    assert.equal(unauthenticated.status, 401, "API 必须要求 Sites 登录身份");
+    assert.equal(unauthenticated.status, 401, "API 必须要求系统会话");
     const health = await worker.fetch(new Request("https://unit.invalid/healthz"), env);
     assert.equal(health.status, 200);
     const crossOrigin = await worker.fetch(new Request("https://unit.invalid/api/finance/refresh", {method: "POST", body: JSON.stringify({period: "2026-11"}),
-      headers: {"oai-authenticated-user-id": "owner-test", Origin: "https://attacker.invalid"}}), env);
+      headers: {Cookie: cookie, Origin: "https://attacker.invalid"}}), env);
     assert.equal(crossOrigin.status, 403, "写操作拒绝跨站来源");
-    const htmlResponse = await worker.fetch(new Request("https://unit.invalid/"), env);
+    const htmlResponse = await worker.fetch(new Request("https://unit.invalid/", {headers: {Cookie: cookie}}), env);
     const html = await htmlResponse.text();
     assert.match(htmlResponse.headers.get("Content-Security-Policy"), /object-src 'none'/);
     for (const label of ["总览", "发票佣金计提", "异常中心", "销售与 SKU 规则"]) assert.match(html, new RegExp(label));
@@ -194,6 +252,7 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
       signing_fee_currency: "EUR", effective_from: "2020-01-01", note: "测试费率"});
 
     now = ms(12, 14);
+    await authenticate();
     assert.equal((await get("/api/finance/meta")).default_period, "2026-11");
     assert.equal((await get("/api/finance/overview")).refreshed.ready, false);
     const originBlocked = await worker.fetch(new Request("https://unit.invalid/internal/finance-sync", {
@@ -212,7 +271,7 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     assert.equal(preview.items[0].provisional, 1, "首次读取时显示明确标记的阶段数据");
     assert.equal((await get("/api/finance/overview?period=2026-11")).ci_count, 2);
     const earlyExport = await worker.fetch(new Request("https://unit.invalid/api/finance/export?period=2026-11",
-      {headers: {"oai-authenticated-user-id": "owner-test"}}), env);
+      {headers: {Cookie: cookie}}), env);
     assert.equal(earlyExport.status, 409);
     await refresh("2026-11");
     env.DB.prepare(`UPDATE invoice_commission_entry SET data=json_remove(data,'$.kit_policy'),
@@ -254,6 +313,7 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     example.order_fulfillment_line.find(line => line._id === "ci-multi-fulfillment-1").fulfilled_at = ms(12, 2);
     assert.equal(JSON.stringify((await get("/api/finance/accruals?period=2026-11")).items), oldSnapshot);
     now = ms(11, 14);
+    await authenticate();
     await get("/api/finance/rules/staff", {staff_id: "s1", starter_rate: .20, reorder_rate: .20, signing_fee: 500,
       signing_fee_currency: "EUR", effective_from: "2026-01-01", note: "调整费率"});
     example.order.push({_id: "new-order", name: "SO-NEW", customer: ref("c1"), customer_type: "option_5d714f6578e", order_type: "option_regular", financial_status_1: "paid", created_time: ms(11, 15)});
@@ -262,6 +322,7 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     example.commercial_invoice_item.push({_id: "new-item", commercial_invoice: ref("ci-new"), order_detail: ref("new-line"), fulfillment_line: ref("new-fulfillment"), quantity: 1, unit_price: 200, discount: 0, amount: 200});
     example.order_fulfillment_line.push({_id: "new-fulfillment", commercial_invoice: ref("ci-new"), fulfilled_quantity: 1, fulfilled_at: ms(11, 20)});
     now = ms(12, 14);
+    await authenticate();
     env.CRM_NAMESPACE = "package_test2__c";
     const forced = await get("/api/finance/refresh", {period: "2026-11", force: true});
     assert.equal(forced.ready, true, "刷新时保留上次已完成的结果");
@@ -299,7 +360,7 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     assert.deepEqual(ledger.entries.map(row => row.entry_kind).sort(), ["ci", "refund"]);
 
     const exported = await worker.fetch(new Request("https://unit.invalid/api/finance/export?period=2026-12",
-      {headers: {"oai-authenticated-user-id": "owner-test", "oai-authenticated-user-email": "owner@example.test"}}), env);
+      {headers: {Cookie: cookie}}), env);
     assert.equal(exported.status, 200);
     const exportedBuffer = new Uint8Array(await exported.arrayBuffer());
     if (process.env.TEST_EXPORT_PATH) writeFileSync(process.env.TEST_EXPORT_PATH, exportedBuffer);
@@ -364,7 +425,7 @@ test("两种首包套餐均允许英法折页任选一件，旧复核按相同�
 
 test("迁移清单完整，新增台账迁移可重复执行", () => {
   const journal = JSON.parse(readFileSync("drizzle/meta/_journal.json", "utf8"));
-  assert.deepEqual(journal.entries.map(entry => entry.tag), ["0000_commission", "0001_live_previews", "0002_staff_visibility", "0003_order_commission_rule", "0004_unified_commission_ledger", "0005_invoice_accrual_only", "0006_monthly_ci_refresh"]);
+  assert.deepEqual(journal.entries.map(entry => entry.tag), ["0000_commission", "0001_live_previews", "0002_staff_visibility", "0003_order_commission_rule", "0004_unified_commission_ledger", "0005_invoice_accrual_only", "0006_monthly_ci_refresh", "0007_accounts"]);
   const db = new DatabaseSync(":memory:");
   for (const file of journal.entries.slice(0, 4)) db.exec(readFileSync(`drizzle/${file.tag}.sql`, "utf8"));
   for (let pass = 0; pass < 2; pass++) {

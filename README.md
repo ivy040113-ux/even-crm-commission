@@ -24,6 +24,8 @@ npm run build
 npm test
 ```
 
-Worker 入口为 `dist/server/index.js`，D1 迁移位于 `drizzle/`。部署使用 Sites 保存的源代码与构建产物。CRM 凭证通过 Sites 后端密钥 `CRM_CLIENT_ID` 和 `CRM_CLIENT_SECRET` 提供。可用 `CRM_NAMESPACE` 配置对象命名空间。线上只允许站点所有者访问。
+Worker 入口为 `dist/server/index.js`，D1 迁移位于 `drizzle/`。部署使用 Sites 保存的源代码与构建产物。CRM 凭证通过 Sites 后端密钥 `CRM_CLIENT_ID` 和 `CRM_CLIENT_SECRET` 提供。可用 `CRM_NAMESPACE` 配置对象命名空间。
+
+访问线上佣金系统需使用系统账号。首位全局管理员的邮箱、初始密码哈希和密码密钥通过 Sites 环境变量 `APP_ADMIN_EMAIL`、`APP_ADMIN_PASSWORD_HASH`、`APP_PASSWORD_PEPPER` 配置。首位管理员登录后可从账号管理开通其它账号。密码密钥用于验证已有账号，不随普通部署变更。
 
 GitHub 的 `sites` 分支保存 Sites 版本。新 checkout 可运行 `sh scripts/setup-github-sync.sh` 配置提交后自动同步。

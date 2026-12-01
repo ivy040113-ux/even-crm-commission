@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>登录 · Even Realities</title>
+  <link rel="icon" type="image/png" href="/even-realities-icon.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="login-page">
+  <main class="card login-card">
+    <img src="/even-realities.png" alt="Even Realities" />
+    <h1>登录佣金系统</h1>
+    <form id="loginForm" method="post" action="/api/auth/login">
+      <label>邮箱<input class="input" type="email" name="email" autocomplete="username" required maxlength="254" /></label>
+      <label>密码<input class="input" type="password" name="password" autocomplete="current-password" required maxlength="256" /></label>
+      <p id="loginError" role="alert" hidden></p>
+      <button class="btn btn-primary" type="submit">登录</button>
+    </form>
+  </main>
+  <script src="/login.js" defer></script>
+</body>
+</html>

@@ -162,7 +162,7 @@ export async function saveSkuRule(crm, db, actor, data) {
   const value = {...sku, commissionable: data.commissionable ? 1 : 0};
   await db.batch([
     statement(db, "INSERT INTO rule(kind,id,data) VALUES('sku',?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data", sku.sku_key, JSON.stringify(value)),
-    audit(db, actor, "sku", sku.sku_key, "save", value),
+    audit(db, actor, "sku", sku.sku_key, "save", {...value, previous: sku}),
   ]);
   return {ok: true};
 }
@@ -174,9 +174,10 @@ export async function saveRefundAlias(db, actor, data) {
     throw new AppError("请填写有效的退款 SKU 和 CRM SKU");
   }
   const value = {refund_sku: refundSku, crm_sku: crmSku, note: String(data.note || "").slice(0, 500)};
+  const previous = await one(db, "SELECT data FROM rule WHERE kind='refund_alias' AND id=?", refundSku);
   await db.batch([
     statement(db, "INSERT INTO rule(kind,id,data) VALUES('refund_alias',?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data", refundSku, JSON.stringify(value)),
-    audit(db, actor, "refund_alias", refundSku, "save", value),
+    audit(db, actor, "refund_alias", refundSku, "save", {...value, previous: previous ? readJson(previous.data) : null}),
   ]);
   return {ok: true};
 }
@@ -208,9 +209,10 @@ export async function saveReview(db, actor, data) {
     kit_policy: KIT_POLICY, kit_check: JSON.stringify(kitCheck),
   };
   const id = `${data.order_id}:${data.code}`;
+  const previous = await one(db, "SELECT data FROM rule WHERE kind='review' AND id=?", id);
   await db.batch([
     statement(db, "INSERT INTO rule(kind,id,data) VALUES('review',?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data", id, JSON.stringify(value)),
-    audit(db, actor, "review", id, "save", value),
+    audit(db, actor, "review", id, "save", {...value, previous: previous ? readJson(previous.data) : null}),
   ]);
   return {ok: true};
 }

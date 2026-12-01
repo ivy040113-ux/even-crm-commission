@@ -15,6 +15,7 @@ const qs = object => {
 };
 async function api(path, options = {}) {
   const result = await fetch(path, {headers: {"Content-Type": "application/json"}, ...options, body: options.body ? JSON.stringify(options.body) : undefined});
+  if (result.status === 401) location.reload();
   const data = await result.json();
   if (!result.ok) throw new Error(data.error || `HTTP ${result.status}`);
   return data;
@@ -41,7 +42,14 @@ function closeDrawer() {
 }
 async function guard(fn) { try { await fn(); } catch (error) { toast(error.message, true); } }
 
-const TITLES = {dashboard: "总览", accruals: "发票佣金计提", exceptions: "异常中心", rules: "销售与 SKU 规则"};
+const TITLES = {dashboard: "总览", accruals: "发票佣金计提", exceptions: "异常中心", rules: "销售与 SKU 规则", accounts: "账号管理", audit: "操作审计", logs: "运行日志"};
+const adminTabs = new Set(["accounts", "audit", "logs"]);
+const ROLE_NAMES = {admin: "全局管理员", finance: "财务人员"};
+const EVENT_NAMES = {login: "登录", account_change: "账号修改", scheduled_sync: "定时同步", manual_sync: "手动同步",
+  background_sync: "后台更新", request_error: "接口错误"};
+const AUDIT_NAMES = {staff: "人员费率", sku: "SKU 规则", refund_alias: "退款 SKU 别名", review: "异常复核"};
+const RESULT_NAMES = {success: "成功", complete: "本批完成", invoices: "处理中 · CI", refunds: "处理中 · 退款",
+  invalid_credentials: "账号或密码错误", error: "失败"};
 const ENTRY_KIND = {ci: "CI 发货计提", refund: "退款冲减", signing_reversal: "签约费冲回"};
 const ORDER_KIND = {first: "首包", reorder: "Reorder"};
 let statusTimer;
@@ -83,6 +91,7 @@ async function loadMeta() {
   $("#accrualStaff").innerHTML = '<option value="">全部销售</option>' + staffOptions(selected);
 }
 async function activate(tab) {
+  if (adminTabs.has(tab) && state.user?.role !== "admin") tab = "dashboard";
   state.tab = tab;
   $$(".nav-item").forEach(button => {
     const active = button.dataset.tab === tab;
@@ -91,11 +100,68 @@ async function activate(tab) {
   });
   $$(".tab-panel").forEach(panel => panel.classList.toggle("active", panel.dataset.panel === tab));
   $("#pageTitle").textContent = TITLES[tab];
-  $("#periodPicker").classList.toggle("hidden", tab === "rules");
-  $("#btnRefresh").classList.toggle("hidden", tab === "rules");
+  const showPeriod = tab !== "rules" && !adminTabs.has(tab);
+  $("#periodPicker").classList.toggle("hidden", !showPeriod);
+  $("#btnRefresh").classList.toggle("hidden", !showPeriod);
   $("#syncStatus").hidden = true;
   history.replaceState(null, "", `#${tab}`);
+  if (adminTabs.has(tab)) {
+    clearTimeout(statusTimer);
+    periodObserver++;
+    return tab === "accounts" ? loadAccounts() : loadAdminHistory(tab);
+  }
   await guard(openPeriod);
+}
+
+async function loadAccounts() {
+  const {items} = await api("/api/admin/accounts");
+  state.accounts = items;
+  const rows = items.map(account => `<tr><td>${esc(account.email)}</td><td>${esc(ROLE_NAMES[account.role])}</td>
+    <td>${account.enabled ? "启用" : "停用"}</td><td>${dateTime(account.updated_at)}</td>
+    <td><button class="btn btn-mini" data-action="edit-account" data-email="${esc(account.email)}">编辑</button></td></tr>`).join("");
+  $("#accountTable").innerHTML = `<thead><tr><th>邮箱</th><th>角色</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead>
+    <tbody>${rows || emptyRow(5)}</tbody>`;
+}
+
+function openAccount(account) {
+  openDrawer(account ? "编辑账号" : "新增账号", `<form class="form-grid" id="accountForm" method="post" action="/api/admin/accounts">
+    <label class="span-2">邮箱<input name="email" class="input" type="email" maxlength="254" value="${esc(account?.email)}" required ${account ? "readonly" : ""} /></label>
+    <label>角色<select name="role" class="input"><option value="finance">财务人员</option><option value="admin" ${account?.role === "admin" ? "selected" : ""}>全局管理员</option></select></label>
+    <label>状态<select name="enabled" class="input"><option value="yes">启用</option><option value="no" ${account?.enabled === 0 ? "selected" : ""}>停用</option></select></label>
+    <label class="span-2">${account ? "新密码" : "密码"}<input name="password" class="input" type="password"
+      autocomplete="new-password" minlength="8" maxlength="256" ${account ? 'placeholder="留空保持原密码"' : "required"} /></label>
+    <div class="form-actions span-2"><button class="btn btn-primary" type="submit">保存</button></div></form>`);
+}
+
+async function saveAccountForm(form) {
+  const data = Object.fromEntries(new FormData(form));
+  if (!data.password) delete data.password;
+  data.enabled = data.enabled === "yes";
+  await api("/api/admin/accounts", {method: "POST", body: data});
+  closeDrawer();
+  await loadAccounts();
+}
+
+async function loadAdminHistory(tab, page = 1) {
+  const isAudit = tab === "audit";
+  const {items, has_more} = await api(`${isAudit ? "/api/finance/audit" : "/api/admin/logs"}?page=${page}`);
+  if (state.tab !== tab) return;
+  const rows = items.map(item => {
+    const action = isAudit ? AUDIT_NAMES[item.entity_type] : EVENT_NAMES[item.action];
+    const target = isAudit ? item.entity_id : item.target;
+    const result = isAudit ? item.detail : RESULT_NAMES[item.result] || item.result;
+    const detail = isAudit || item.action === "account_change"
+      ? `<details><summary>查看记录</summary><pre class="audit-detail">${esc(JSON.stringify(JSON.parse(result), null, 2))}</pre></details>`
+      : esc(result);
+    return `<tr><td>${dateTime(item.created_at)}</td><td>${esc(action || item.action)}</td><td>${esc(item.actor || "系统")}</td>
+      <td>${esc(target || "—")}</td><td>${detail}</td></tr>`;
+  }).join("");
+  $(isAudit ? "#auditTable" : "#logTable").innerHTML = `<thead><tr><th>时间</th><th>操作</th><th>执行者</th><th>对象</th><th>结果</th></tr></thead>
+    <tbody>${rows || emptyRow(5)}</tbody>`;
+  $(isAudit ? "#auditPager" : "#logPager").innerHTML =
+    `<button class="btn btn-mini" data-action="admin-history" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>上一页</button>
+    <span class="muted">第 ${page} 页</span>
+    <button class="btn btn-mini" data-action="admin-history" data-page="${page + 1}" ${has_more ? "" : "disabled"}>下一页</button>`;
 }
 async function loadCurrent() {
   if (state.tab === "dashboard") return loadDashboard();
@@ -428,9 +494,20 @@ document.addEventListener("click", event => {
     if (action === "staff-rule-history") return openStaffRuleHistory(element.dataset.id);
     if (action === "save-sku") return saveSku(Number(element.dataset.index));
     if (action === "review-kit") return reviewKit(element);
+    if (action === "logout") {
+      await api("/api/auth/logout", {method: "POST"});
+      return location.reload();
+    }
+    if (action === "add-account") return openAccount();
+    if (action === "edit-account") return openAccount(state.accounts?.find(account => account.email === element.dataset.email));
+    if (action === "admin-history" && adminTabs.has(state.tab)) return loadAdminHistory(state.tab, Number(element.dataset.page));
   });
 });
 document.addEventListener("submit", event => {
+  if (event.target.id === "accountForm") {
+    event.preventDefault();
+    return guard(() => saveAccountForm(event.target));
+  }
   if (!["staffRuleForm", "aliasForm"].includes(event.target.id)) return;
   event.preventDefault();
   guard(() => event.target.id === "staffRuleForm" ? saveStaffRule(event.target) : saveAlias(event.target));
@@ -452,6 +529,13 @@ $("#drawerOverlay").addEventListener("click", closeDrawer);
 document.addEventListener("keydown", event => { if (event.key === "Escape") closeDrawer(); });
 
 (async function init() {
+  await guard(async () => {
+    const {user} = await api("/api/auth/session");
+    state.user = user;
+    $("#signedInEmail").textContent = user.email;
+    if (user.role === "admin") $$("[data-admin]").forEach(button => button.classList.remove("hidden"));
+  });
+  if (!state.user) return;
   const today = new Date(Date.now() + 8 * 3600000);
   state.period = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
   const requested = location.hash.slice(1), tab = ["settlements", "orders"].includes(requested) ? "accruals" : requested;

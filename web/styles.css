@@ -154,3 +154,15 @@ td.wrap, th.wrap { min-width: 170px; white-space: normal; }
 .trend-track { display: flex; align-items: flex-end; justify-content: center; border-bottom: 1px solid var(--border-strong); }
 .trend-bar { width: min(30px, 65%); height: var(--bar-height); min-height: 1px; border-radius: 3px 3px 0 0; background: var(--primary); }
 .trend-bar.pending { background: var(--border); }
+
+.login-page { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+.login-card { width: min(100%, 420px); padding: 32px; margin: 0; }
+.login-card img { display: block; width: 176px; max-width: 100%; margin-bottom: 28px; }
+.login-card h1 { margin: 0 0 24px; font-size: 24px; }
+.login-card form, .login-card label { display: grid; gap: 8px; }
+.login-card form { gap: 18px; }
+.login-card .input { width: 100%; min-height: 42px; font-size: 16px; }
+.login-card #loginError { margin: 0; color: #a52222; }
+.account-menu { display: grid; gap: 8px; padding: 14px 10px; font-size: 13px; overflow-wrap: anywhere; }
+.account-menu .btn { justify-self: start; }
+.audit-detail { max-width: 480px; white-space: pre-wrap; overflow-wrap: anywhere; }
