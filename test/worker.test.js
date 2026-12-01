@@ -188,14 +188,22 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     const html = await htmlResponse.text();
     assert.match(htmlResponse.headers.get("Content-Security-Policy"), /object-src 'none'/);
     for (const label of ["总览", "发票佣金计提", "异常中心", "销售与 SKU 规则"]) assert.match(html, new RegExp(label));
-    assert.doesNotMatch(html, /data-tab="settlements"|data-tab="orders"|汇率管理/);
+    assert.doesNotMatch(html, /data-tab="settlements"|data-tab="orders"|汇率管理|id="btnRefresh"/);
     await get("/api/finance/rules/staff", {staff_id: "s1", starter_rate: .10, reorder_rate: .10, signing_fee: 500,
       signing_fee_currency: "EUR", effective_from: "2020-01-01", note: "测试费率"});
 
     now = ms(12, 14);
     assert.equal((await get("/api/finance/meta")).default_period, "2026-11");
     assert.equal((await get("/api/finance/overview")).refreshed.ready, false);
-    const partial = await get("/api/finance/refresh", {period: "2026-11"});
+    const originBlocked = await worker.fetch(new Request("https://unit.invalid/internal/finance-sync", {
+      method: "POST", headers: {Origin: "https://unknown.test"},
+    }), env);
+    assert.equal(originBlocked.status, 403);
+    const scheduled = await worker.fetch(new Request("https://unit.invalid/internal/finance-sync", {method: "POST"}), env);
+    assert.equal(scheduled.status, 200);
+    const partial = await scheduled.json();
+    assert.equal(partial.period, "2026-11");
+    assert.equal(partial.done, false);
     assert.equal(partial.ready, false);
     assert.equal(partial.scanned, 100);
     const preview = await get("/api/finance/accruals?period=2026-11");
@@ -209,9 +217,10 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     env.DB.prepare(`UPDATE invoice_commission_entry SET data=json_remove(data,'$.kit_policy'),
       issues='["首包配置待复核"]', signing_fee=NULL WHERE period='2026-11' AND order_kind='first'`).bind().run();
     assert.equal((await get("/api/finance/status?period=2026-11")).stale, true);
-    assert.equal((await get("/api/finance/trend?period=2026-11")).months.at(-1).recheck, true);
     await refresh("2026-11");
-    assert.equal((await get("/api/finance/trend?period=2026-11")).months.at(-1).recheck, false);
+    now += 11 * 60_000;
+    assert.equal((await get("/api/finance/status?period=2026-11")).stale, false, "查看页面不会因月度快照满十分钟而重抓 CRM");
+    now -= 11 * 60_000;
     const novemberOverview = await get("/api/finance/overview?period=2026-11");
     assert.equal(novemberOverview.ci_count, 3, "未完全发货的 CI 和未知销售不参与计提");
     const usd = novemberOverview.staff.find(row => row.currency === "USD");

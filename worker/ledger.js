@@ -1,6 +1,5 @@
 import { AppError, monthCheck, relativeMonth } from "./crm.js";
 import { all, one, readJson, round, statement } from "./rules.js";
-import { KIT_POLICY } from "./starter-kit.js";
 
 const columns = ["entry_id","entry_kind","period","occurred_at","source_id","commission_id","order_id","order_name","ci_id","ci_no",
   "staff_id","staff_name","order_kind","order_date","currency","base_amount","rate","commission_amount","signing_fee","signing_currency",
@@ -120,19 +119,15 @@ export async function overview(db, period) {
 export async function monthlyTrend(db, period) {
   monthCheck(period);
   const start = relativeMonth(period, -11);
-  const [ready, rows, pending] = await Promise.all([
-    all(db, `SELECT period,${oldStarterKitData} AS kit_recheck
-      FROM invoice_refresh WHERE period BETWEEN ? AND ? AND refreshed_at IS NOT NULL`, KIT_POLICY, start, period),
+  const [ready, rows] = await Promise.all([
+    all(db, "SELECT period FROM invoice_refresh WHERE period BETWEEN ? AND ? AND refreshed_at IS NOT NULL", start, period),
     all(db, `SELECT period,currency,SUM(commission_amount) total FROM ${table}
       WHERE period BETWEEN ? AND ? AND issues='[]' AND entry_kind='ci' AND currency IS NOT NULL GROUP BY period,currency`, start, period),
-    all(db, `SELECT DISTINCT i.period FROM ${table} i JOIN invoice_refresh r ON i.period=r.period
-      WHERE i.period BETWEEN ? AND ? AND r.refreshed_at<? AND i.entry_kind='ci'
-        AND i.issues LIKE '%尚未发货或发货记录不完整%'`, start, period, Date.now() - 30 * 60_000),
   ]);
-  const complete = new Set(ready.map(row => row.period)), recheck = new Set([...pending, ...ready.filter(row => row.kit_recheck)].map(row => row.period));
+  const complete = new Set(ready.map(row => row.period));
   return Array.from({length: 12}, (_, index) => {
     const month = relativeMonth(start, index);
-    return {period: month, ready: complete.has(month), recheck: recheck.has(month), totals: complete.has(month) ? rows.filter(row => row.period === month) : []};
+    return {period: month, ready: complete.has(month), totals: complete.has(month) ? rows.filter(row => row.period === month) : []};
   });
 }
 

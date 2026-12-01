@@ -2,24 +2,25 @@ import { currentMonth, monthCheck, relativeMonth } from "./crm.js";
 import { calculateAccruals, invoicePage } from "./accruals.js";
 import { calculateRefunds } from "./refunds.js";
 import { completeInvoiceMonth, oldStarterKitData, serializeEntries } from "./ledger.js";
-import { one, run, statement } from "./rules.js";
+import { all, one, run, statement } from "./rules.js";
 import { KIT_POLICY } from "./starter-kit.js";
 
 const pageSize = 100;
 const leaseMs = 120_000;
-const maxAge = 10 * 60_000;
+const scheduledAge = 55 * 60_000;
+const lateShipmentAge = 24 * 60 * 60_000;
 export const defaultPeriod = () => relativeMonth(currentMonth(), -1);
 
 export async function refreshInfo(db, period) {
   monthCheck(period);
-  const row = await one(db, `SELECT refreshed_at,run_id,offset,completed_revision,
+  const row = await one(db, `SELECT refreshed_at,run_id,offset,completed_revision,lease_until,
     (SELECT COALESCE(MAX(id),0) FROM audit) revision,
     ${oldStarterKitData} AS kit_stale FROM invoice_refresh WHERE period=?`, KIT_POLICY, period);
   const ready = !!row?.refreshed_at;
-  const stale = !ready || !!row.run_id || !!row.kit_stale || row.completed_revision !== row.revision || row.refreshed_at < Date.now() - maxAge;
+  const stale = !ready || !!row.run_id || !!row.kit_stale || row.completed_revision !== row.revision;
   const phase = row?.run_id ? (row.offset < 0 ? "refunds" : "invoices") : null;
   const preview = !ready && (phase === "refunds" || (row?.offset || 0) > 0);
-  return {period, ready, stale, phase, preview, refreshed_at: row?.refreshed_at || null, scanned: Math.max(0, row?.offset || 0)};
+  return {period, ready, stale, phase, preview, busy: Number(row?.lease_until || 0) > Date.now(), refreshed_at: row?.refreshed_at || null, scanned: Math.max(0, row?.offset || 0)};
 }
 
 export async function refreshPeriod(crm, db, period, force = false) {
@@ -33,8 +34,8 @@ export async function refreshPeriod(crm, db, period, force = false) {
       run_revision=revision,lease_until=?
     FROM (SELECT COALESCE(MAX(id),0) revision FROM audit)
     WHERE period=? AND lease_until<=?
-      AND (run_id IS NOT NULL OR refreshed_at IS NULL OR completed_revision<>revision OR refreshed_at<=? OR ?=1 OR ${oldStarterKitData})
-    RETURNING run_id,offset`, runId, lease, period, now, now - maxAge, Number(force), KIT_POLICY);
+      AND (run_id IS NOT NULL OR refreshed_at IS NULL OR completed_revision<>revision OR ?=1 OR ${oldStarterKitData})
+    RETURNING run_id,offset`, runId, lease, period, now, Number(force), KIT_POLICY);
   if (!state) return refreshInfo(db, period);
 
   try {
@@ -66,4 +67,41 @@ export async function refreshPeriod(crm, db, period, force = false) {
     throw error;
   }
   return refreshInfo(db, period);
+}
+
+
+export async function requestMonth(db, period) {
+  if (period <= currentMonth()) await run(db, "INSERT OR IGNORE INTO invoice_refresh(period) VALUES(?)", period);
+}
+
+export async function advanceFinanceSync(crm, db) {
+  const current = currentMonth(), previous = defaultPeriod(), first = relativeMonth(previous, -11);
+  await run(db, `INSERT OR IGNORE INTO invoice_refresh(period)
+    SELECT value FROM json_each(?)`, JSON.stringify([current, ...Array.from({length: 12}, (_, index) => relativeMonth(previous, -index))]));
+  const now = Date.now();
+  const due = await all(db, `SELECT period,lease_until,run_id,refreshed_at
+    FROM invoice_refresh
+    WHERE period<=? AND (
+      run_id IS NOT NULL OR refreshed_at IS NULL OR
+      (period IN (?,?) AND refreshed_at<=?) OR
+      (period>=? AND (
+        completed_revision IS NOT (SELECT COALESCE(MAX(id),0) FROM audit)
+        OR ${oldStarterKitData}
+        OR (refreshed_at<=? AND EXISTS (
+          SELECT 1 FROM invoice_commission_entry i WHERE i.period=invoice_refresh.period
+          AND i.entry_kind='ci' AND i.issues LIKE '%尚未发货或发货记录不完整%'
+        ))
+      ))
+    )
+    ORDER BY CASE period WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END, period DESC`,
+    current, previous, current, now - scheduledAge, first, KIT_POLICY, now - lateShipmentAge, previous, current);
+  if (!due.length) return {done: true};
+  const next = due.find(row => row.lease_until <= now);
+  if (!next) return {done: false, retry_after_ms: Math.max(1000, Math.min(5000, Math.min(...due.map(row => row.lease_until)) - now))};
+  try {
+    return {done: false, ...await refreshPeriod(crm, db, next.period, !next.run_id && !!next.refreshed_at)};
+  } catch (error) {
+    await run(db, "UPDATE invoice_refresh SET lease_until=? WHERE period=? AND run_id IS NOT NULL AND lease_until=0", now + 120_000, next.period);
+    throw error;
+  }
 }

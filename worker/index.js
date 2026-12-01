@@ -4,7 +4,7 @@ import brandIcon from "../web/even-realities-icon.png";
 import { AppError, configured, currentMonth, makeCRM, monthCheck, relativeMonth } from "./crm.js";
 import { configuredPeople, one, rules, saveRefundAlias, saveReview, saveSkuRule, saveStaffRule, staffRuleHistory } from "./rules.js";
 import { commissionDetail, entriesForPeriod, listEntries, listExceptions, monthlyTrend, overview } from "./ledger.js";
-import { defaultPeriod, refreshInfo, refreshPeriod } from "./refresh.js";
+import { advanceFinanceSync, defaultPeriod, refreshInfo, refreshPeriod, requestMonth } from "./refresh.js";
 import { KIT_POLICY, starterKitTemplates } from "./starter-kit.js";
 import { accrualWorkbook } from "./excel.js";
 
@@ -47,10 +47,31 @@ async function readiness(env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname, method = request.method;
     if (method === "GET" && path === "/healthz") return readiness(env);
     if (method === "GET" && Object.hasOwn(staticFiles, path)) return serveAsset(path);
+    // This shared update operation is protected by the owner-only Sites dispatch boundary.
+    // The platform validates service callers before forwarding the request.
+    if (path === "/internal/finance-sync") {
+      if (method !== "POST") return response({error: "请求方法不可用"}, 405);
+      if (request.headers.has("Origin") || request.headers.get("Sec-Fetch-Site") === "cross-site") {
+        return response({error: "请求来源无效"}, 403);
+      }
+      if (!env.DB) return response({error: "站点云数据库尚未绑定"}, 503);
+      try {
+        const urlPeriod = url.searchParams.get("initialize");
+        const crm = makeCRM(env);
+        if (urlPeriod) {
+          if (![currentMonth(), defaultPeriod()].includes(urlPeriod)) throw new AppError("仅可初始化当前或上一个月份", 400);
+          return response(await refreshPeriod(crm, env.DB, urlPeriod, true));
+        }
+        return response(await advanceFinanceSync(crm, env.DB));
+      } catch (error) {
+        console.error("Automatic finance sync failed", error instanceof AppError ? error.status : error?.name);
+        return response({error: error instanceof AppError ? error.message : "自动更新失败，稍后重试"}, error instanceof AppError ? error.status : 500);
+      }
+    }
     if (!path.startsWith("/api/")) return response({error: "页面不存在"}, 404);
     const authenticated = request.headers.get("oai-authenticated-user-id");
     if (!authenticated) return response({error: "请通过 Sites 登录后访问"}, 401);
@@ -68,7 +89,16 @@ export default {
         return response({current, default_period: defaultPeriod(), revision: Number(revision?.revision || 0),
           periods: Array.from({length: 120}, (_, index) => relativeMonth(current, -index)), staff: await configuredPeople(crm, env.DB)});
       }
-      if (path === "/api/finance/status" && method === "GET") return response(await refreshInfo(env.DB, periodOf(url)));
+      if (path === "/api/finance/status" && method === "GET") {
+        const period = periodOf(url), progress = await refreshInfo(env.DB, period);
+        if (ctx && progress.stale && !progress.busy && period <= currentMonth()) {
+          await requestMonth(env.DB, period);
+          ctx.waitUntil(refreshPeriod(crm, env.DB, period).catch(error => {
+            console.error("Background finance sync failed", period, error instanceof AppError ? error.status : error?.name);
+          }));
+        }
+        return response(progress);
+      }
       if (path === "/api/finance/refresh" && method === "POST") {
         const body = await request.json();
         const refreshCRM = body.force === true ? makeCRM(env, {fresh: true}) : crm;
@@ -128,7 +158,7 @@ export default {
         const entry = await one(env.DB, `SELECT data FROM invoice_commission_entry
           WHERE entry_id=? AND order_id=? AND entry_kind='ci' AND issues LIKE '%首包配置待复核%'`, String(body.entry_id || ""), orderId);
         const detail = entry ? JSON.parse(entry.data) : null;
-        if (detail?.kit_policy !== KIT_POLICY) throw new AppError("请刷新月份数据后再复核首包", 409);
+        if (detail?.kit_policy !== KIT_POLICY) throw new AppError("请等月份自动更新完成后再复核首包", 409);
         return response(await saveReview(env.DB, user, {...body, order_id: orderId, kit_check: detail.kit_check}));
       }
       return response({error: "接口不存在或已随旧结算链路移除"}, 404);

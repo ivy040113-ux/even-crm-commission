@@ -44,8 +44,8 @@ async function guard(fn) { try { await fn(); } catch (error) { toast(error.messa
 const TITLES = {dashboard: "总览", accruals: "发票佣金计提", exceptions: "异常中心", rules: "销售与 SKU 规则"};
 const ENTRY_KIND = {ci: "CI 发货计提", refund: "退款冲减", signing_reversal: "签约费冲回"};
 const ORDER_KIND = {first: "首包", reorder: "Reorder"};
-const activeRefreshes = new Map();
-let historyTask;
+let statusTimer;
+let periodObserver = 0;
 const state = {trend: [], tab: "dashboard", period: null, meta: {staff: [], periods: []}, accrualPage: 1, accrualPages: 0,
   exceptionPage: 1, exceptionPages: 0, rowMap: new Map(), staffRules: [], staffDirectory: [], skuRules: []};
 
@@ -77,6 +77,7 @@ async function loadMeta() {
   state.meta = meta;
   state.period = state.period || meta.default_period;
   $("#globalPeriod").value = state.period;
+  $("#globalPeriod").max = meta.current;
   const selected = $("#accrualStaff").value;
   $("#accrualStaff").innerHTML = '<option value="">全部销售</option>' + staffOptions(selected);
 }
@@ -90,7 +91,6 @@ async function activate(tab) {
   $$(".tab-panel").forEach(panel => panel.classList.toggle("active", panel.dataset.panel === tab));
   $("#pageTitle").textContent = TITLES[tab];
   $("#periodPicker").classList.toggle("hidden", tab === "rules");
-  $("#btnRefresh").classList.toggle("hidden", tab === "rules");
   $("#syncStatus").hidden = true;
   history.replaceState(null, "", `#${tab}`);
   await guard(openPeriod);
@@ -349,60 +349,34 @@ function showSyncProgress(period, progress) {
   status.hidden = false;
 }
 
-function preparePeriod(period, force = false) {
-  if (activeRefreshes.has(period)) return activeRefreshes.get(period);
-  const promise = (async () => {
-    let progress = await api("/api/finance/status?" + qs({period}));
-    while (progress.stale || force) {
-      const previous = progress;
-      progress = await api("/api/finance/refresh", {method: "POST", body: {period, force}});
-      force = false;
-      if (progress.stale && state.period === period && state.tab !== "rules") {
-        showSyncProgress(period, progress);
-        if (progress.preview && (progress.scanned !== previous.scanned || progress.phase !== previous.phase)) await loadCurrent();
-      }
-      if (progress.stale && progress.scanned === previous.scanned) await new Promise(resolve => setTimeout(resolve, 600));
-    }
-    return progress;
-  })().finally(() => activeRefreshes.delete(period));
-  activeRefreshes.set(period, promise);
-  return promise;
-}
-
-function startTrendHistory(period) {
-  if (historyTask?.period === period || !state.trend.some(month => !month.ready || month.recheck)) return;
-  const task = {period};
-  historyTask = task;
-  void (async () => {
-    for (const month of state.trend.slice().reverse()) {
-      if (state.tab !== "dashboard" || state.period !== period || historyTask !== task) break;
-      if (month.ready && !month.recheck) continue;
-      await preparePeriod(month.period);
-      await loadTrend(period);
-    }
-  })().catch(error => {
-    if (state.tab === "dashboard" && state.period === period) toast(error.message, true);
-  }).finally(() => { if (historyTask === task) historyTask = null; });
-}
-
-async function openPeriod(force = false) {
-  const period = state.period;
-  if (state.tab === "rules") return loadCurrent();
-  const status = $("#syncStatus");
+async function openPeriod() {
+  const period = state.period, observer = ++periodObserver;
+  clearTimeout(statusTimer);
+  $("#syncStatus").hidden = true;
   await loadCurrent();
-  if (state.period !== period || state.tab === "rules") return;
-  const info = await api("/api/finance/status?" + qs({period}));
-  if (state.period !== period || state.tab === "rules") return;
-  if (info.stale || force) {
-    showSyncProgress(period, info);
+  if (observer !== periodObserver || state.tab === "rules") return;
+
+  let previous;
+  const readStatus = async () => {
+    let delay = 45_000;
     try {
-      await preparePeriod(period, force);
-      if (state.period === period && state.tab !== "rules") await loadCurrent();
-    } finally {
-      if (state.period === period) status.hidden = true;
+      const progress = await api("/api/finance/status?" + qs({period}));
+      if (observer !== periodObserver) return;
+      const changed = previous && (progress.refreshed_at !== previous.refreshed_at
+        || (progress.preview && (progress.scanned !== previous.scanned || progress.phase !== previous.phase)));
+      if (changed || (!previous && progress.preview)) await loadCurrent();
+      else if (previous && state.tab === "dashboard") await loadTrend(period);
+      if (observer !== periodObserver) return;
+      if (progress.stale || !progress.ready) showSyncProgress(period, progress);
+      else $("#syncStatus").hidden = true;
+      previous = progress;
+      if (progress.stale) delay = 6000;
+    } catch {
+      if (observer !== periodObserver) return;
     }
-  }
-  if (state.period === period && state.tab === "dashboard") startTrendHistory(period);
+    statusTimer = setTimeout(readStatus, delay);
+  };
+  void readStatus();
 }
 
 document.addEventListener("click", event => {
@@ -445,7 +419,6 @@ $("#globalPeriod").addEventListener("change", () => guard(async () => {
   if (!$("#globalPeriod").value) { $("#globalPeriod").value = state.period; return; }
   state.period = $("#globalPeriod").value; state.accrualPage = 1; state.exceptionPage = 1; await openPeriod();
 }));
-$("#btnRefresh").addEventListener("click", () => guard(() => openPeriod(true)));
 $("#trendCurrency").addEventListener("change", renderTrend);
 $("#accrualState").addEventListener("change", () => guard(() => { state.accrualPage = 1; return loadAccruals(); }));
 $("#accrualSearch").addEventListener("keydown", event => { if (event.key === "Enter") guard(() => { state.accrualPage = 1; return loadAccruals(); }); });
@@ -459,7 +432,6 @@ document.addEventListener("keydown", event => { if (event.key === "Escape") clos
 (async function init() {
   const today = new Date(Date.now() + 8 * 3600000);
   state.period = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
-  await guard(loadMeta);
   const requested = location.hash.slice(1), tab = ["settlements", "orders"].includes(requested) ? "accruals" : requested;
-  await guard(() => activate(Object.hasOwn(TITLES, tab) ? tab : "dashboard"));
+  await Promise.all([guard(loadMeta), guard(() => activate(Object.hasOwn(TITLES, tab) ? tab : "dashboard"))]);
 })();
