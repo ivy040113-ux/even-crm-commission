@@ -4,11 +4,11 @@ const memo = new Map();
 let auth;
 
 export const fields = {
-  order: ["_id","_updatedAt","name","customer","customer_type","financial_status_1","order_type","created_time"],
-  order_details: ["_id","order","lineitem_sku","lineitem_title","lineitem_quantity","sales_consultant"],
+  order: ["_id","_updatedAt","name","customer","customer_type","order_type","created_time"],
+  order_details: ["_id","order","lineitem_sku","lineitem_title","lineitem_quantity"],
   sales_staff: ["_id","sales_agent","status"],
-  customer: ["_id","client_name"],
-  commercial_invoice: ["_id","_createdAt","ci_no","invoice_date","customer","order","type","currency","status","subtotal_amount"],
+  customer: ["_id","client_name","sales_consultant"],
+  commercial_invoice: ["_id","_createdAt","ci_no","customer","order","type","currency","status","subtotal_amount"],
   commercial_invoice_item: ["_id","commercial_invoice","order_detail","fulfillment_line","quantity","unit_price","discount","amount"],
   order_fulfillment_line: ["_id","fulfilled_at","fulfilled_quantity","commercial_invoice"],
   after_sales_order: ["_id","_createdAt","as_id","order","refund","refund_status","description","currency_code"],

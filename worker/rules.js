@@ -49,7 +49,7 @@ function skuRows(overrides) {
 
 function staffTimeline(current, records) {
   const first = records[0] && readJson(records[0].detail);
-  const baseline = first?.previous || current;
+  const baseline = first?.previous || first || current;
   const versions = [{...terms(baseline), version_id: `staff:${current.staff_id}:initial`, effective_at: null}];
   const changes = records.map(row => {
     const {previous, ...after} = readJson(row.detail);
@@ -136,7 +136,6 @@ export async function saveStaffRule(crm, db, actor, data) {
     || !Number.isFinite(signingFee) || signingFee < 0 || !/^[A-Z]{3}$/.test(signingCurrency)) {
     throw new AppError("请核对人员、费率和币种");
   }
-  if (data.effective_from && !/^\d{4}-\d{2}-\d{2}$/.test(data.effective_from)) throw new AppError("生效日期格式不正确");
   const current = await rules(crm, db);
   const existing = current.staffRules.find(row => row.staff_id === staffId);
   const crmName = current.staff.find(row => row.staff_id === staffId)?.name;
@@ -146,7 +145,7 @@ export async function saveStaffRule(crm, db, actor, data) {
     preset_name: existing?.preset_name || (seeds.staff.some(([name]) => name === data.preset_name) ? data.preset_name : undefined),
     starter_rate: starterRate, reorder_rate: reorderRate, signing_fee: signingFee,
     signing_fee_currency: signingCurrency,
-    effective_from: data.effective_from || null, note: String(data.note || "").slice(0, 500),
+    effective_from: null, note: String(data.note || "").slice(0, 500),
   };
   const previous = existing ? {...terms(existing), effective_from: existing.effective_from || null} : null;
   await db.batch([

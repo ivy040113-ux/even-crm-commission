@@ -1,129 +1,141 @@
-import { AppError, chunks, monthCheck, number } from "./crm.js";
-import { readJson, round } from "./rules.js";
+import { AppError, monthCheck, relativeMonth } from "./crm.js";
+import { all, one, readJson, round, statement } from "./rules.js";
 
 const columns = ["entry_id","entry_kind","period","occurred_at","source_id","commission_id","order_id","order_name","ci_id","ci_no",
   "staff_id","staff_name","order_kind","order_date","currency","base_amount","rate","commission_amount","signing_fee","signing_currency",
   "rule_version","issues","data","updated_at"];
+const table = "invoice_commission_entry";
+const rowValues = columns.map(column => `json_extract(value,'$.${column}')`).join(",");
 
-function sqlRow(row) {
-  return {
-    ...row, order_name: row.order_name || null, ci_id: row.ci_id || null, ci_no: row.ci_no || null,
-    staff_name: row.staff_name || null, order_kind: row.order_kind || null, order_date: row.order_date || null,
-    currency: row.currency || null, base_amount: row.base_amount ?? null, rate: row.rate ?? null,
-    commission_amount: row.commission_amount ?? null, signing_fee: row.signing_fee ?? 0, signing_currency: row.signing_currency || null,
-    rule_version: row.rule_version || null, issues: JSON.stringify(row.issues || []), data: JSON.stringify(row.data || {}), updated_at: Date.now(),
-  };
+export function serializeEntries(rows) {
+  return JSON.stringify(rows.map(row => ({
+    ...row, issues: JSON.stringify(row.issues || []), data: JSON.stringify(row.data || {}), updated_at: Date.now(),
+  })));
 }
 
-async function upsertEntries(db, rows) {
-  for (const group of chunks(rows.map(sqlRow), 100)) {
-    await db.prepare(`INSERT INTO invoice_commission_entry(${columns.join(",")})
-      SELECT ${columns.map(column => `json_extract(value,'$.${column}')`).join(",")} FROM json_each(?) WHERE true
-      ON CONFLICT(entry_id) DO UPDATE SET ${columns.filter(column => column !== "entry_id").map(column => `${column}=excluded.${column}`).join(",")}`)
-      .bind(JSON.stringify(group)).run();
-  }
-}
-
-export async function saveCIEntries(db, period, rows) {
-  if (period) {
-    monthCheck(period);
-    await db.prepare("DELETE FROM invoice_commission_entry WHERE period=? AND entry_kind='ci'").bind(period).run();
-  }
-  await upsertEntries(db, rows);
-}
-
-export async function saveRefundEntries(db, period, rows) {
-  monthCheck(period);
-  await db.prepare("DELETE FROM invoice_commission_entry WHERE period=? AND entry_kind IN ('refund','signing_reversal')").bind(period).run();
-  await upsertEntries(db, rows);
+export async function completeInvoiceMonth(db, period, runId, lease, refunds) {
+  const held = "EXISTS (SELECT 1 FROM invoice_refresh WHERE period=? AND run_id=? AND lease_until=?)";
+  const guard = [period, runId, lease];
+  await db.batch([
+    statement(db, `DELETE FROM ${table} WHERE period=? AND ${held}`, period, ...guard),
+    statement(db, `INSERT INTO ${table}(${columns.join(",")}) SELECT ${rowValues}
+      FROM invoice_refresh_page p, json_each(p.data) WHERE p.period=? AND p.run_id=? AND ${held}`, period, runId, ...guard),
+    statement(db, `INSERT INTO ${table}(${columns.join(",")}) SELECT ${rowValues} FROM json_each(?) WHERE ${held}`,
+      serializeEntries(refunds), ...guard),
+    statement(db, `DELETE FROM invoice_refresh_page WHERE period=? AND ${held}`, period, ...guard),
+    statement(db, `UPDATE invoice_refresh SET refreshed_at=?,completed_revision=run_revision,run_id=NULL,offset=0,lease_until=0
+      WHERE period=? AND run_id=? AND lease_until=?`, Date.now(), ...guard),
+  ]);
 }
 
 export function parseEntry(row) {
   return {...row, issues: readJson(row.issues || "[]"), data: readJson(row.data || "{}")};
 }
 
-export async function listEntries(db, {period, staff_id = "", kind = "", page = 1, size = 20} = {}) {
+async function selectEntries(db, conditions, args, page, size) {
+  const where = conditions.join(" AND ");
+  const total = Number((await one(db, `SELECT COUNT(*) count FROM ${table} WHERE ${where}`, ...args))?.count || 0);
+  const pages = Math.ceil(total / size), current = pages ? Math.min(Math.max(1, Number(page) || 1), pages) : 1;
+  const rows = await all(db, `SELECT * FROM ${table} WHERE ${where}
+    ORDER BY occurred_at DESC,entry_id DESC LIMIT ? OFFSET ?`, ...args, size, (current - 1) * size);
+  return {items: rows.map(parseEntry), total, page: current, pages, size};
+}
+
+function addSearch(conditions, args, query) {
+  if (!query) return;
+  conditions.push("(instr(lower(order_name),lower(?))>0 OR instr(lower(ci_no),lower(?))>0 OR instr(lower(order_id),lower(?))>0 OR instr(lower(json_extract(data,'$.cn_no')),lower(?))>0)");
+  const search = query.slice(0, 100);
+  args.push(search, search, search, search);
+}
+
+export async function listEntries(db, {period, staff_id = "", kind = "", status = "", q = "", page = 1, size = 20} = {}) {
   monthCheck(period);
   const conditions = ["period=?"], args = [period];
   if (staff_id) { conditions.push("staff_id=?"); args.push(staff_id); }
   if (kind === "ci") conditions.push("entry_kind='ci'");
   if (kind === "refund") conditions.push("entry_kind IN ('refund','signing_reversal')");
-  const where = conditions.join(" AND ");
-  const total = Number((await db.prepare(`SELECT COUNT(*) count FROM invoice_commission_entry WHERE ${where}`).bind(...args).first())?.count || 0);
-  const pages = Math.ceil(total / size), current = pages ? Math.min(Math.max(1, Number(page) || 1), pages) : 1;
-  const rows = (await db.prepare(`SELECT * FROM invoice_commission_entry WHERE ${where}
-    ORDER BY occurred_at DESC,entry_id DESC LIMIT ? OFFSET ?`).bind(...args, size, (current - 1) * size).all()).results;
-  return {items: rows.map(parseEntry), total, page: current, pages, size};
-}
-
-export async function periodSummary(db, period) {
-  monthCheck(period);
-  const rows = (await db.prepare(`SELECT currency,
-    COUNT(DISTINCT CASE WHEN entry_kind='ci' AND issues='[]' AND commission_amount IS NOT NULL THEN ci_id END) ci_count,
-    SUM(CASE WHEN entry_kind='ci' AND commission_amount IS NOT NULL THEN commission_amount ELSE 0 END) shipment_amount,
-    SUM(CASE WHEN entry_kind='refund' AND commission_amount IS NOT NULL THEN commission_amount ELSE 0 END) refund_amount,
-    SUM(CASE WHEN issues<>'[]' THEN 1 ELSE 0 END) issue_count
-    FROM invoice_commission_entry WHERE period=? GROUP BY currency ORDER BY currency`).bind(period).all()).results;
-  const signingRows = (await db.prepare(`SELECT signing_currency currency,
-    SUM(CASE WHEN entry_kind='ci' AND signing_fee IS NOT NULL THEN signing_fee ELSE 0 END) accrued,
-    SUM(CASE WHEN entry_kind='signing_reversal' AND signing_fee IS NOT NULL THEN signing_fee ELSE 0 END) reversed
-    FROM invoice_commission_entry WHERE period=? AND signing_fee<>0 GROUP BY signing_currency ORDER BY signing_currency`).bind(period).all()).results;
-  const totals = rows.map(row => ({...row, net_amount: round((row.shipment_amount || 0) + (row.refund_amount || 0))}));
-  const signing = signingRows.map(row => ({...row, net: round((row.accrued || 0) + (row.reversed || 0))}));
-  return {
-    totals, signing, issue_count: totals.reduce((sum, row) => sum + Number(row.issue_count || 0), 0),
-    ci_count: totals.reduce((sum, row) => sum + Number(row.ci_count || 0), 0),
-  };
-}
-
-export async function overview(db, period) {
-  const [summary, staffRows] = await Promise.all([
-    periodSummary(db, period),
-    db.prepare(`SELECT staff_id,staff_name,currency,
-      COUNT(DISTINCT CASE WHEN entry_kind='ci' AND issues='[]' AND commission_amount IS NOT NULL THEN ci_id END) ci_count,
-      SUM(CASE WHEN entry_kind='ci' AND commission_amount IS NOT NULL THEN commission_amount ELSE 0 END) shipment_amount,
-      SUM(CASE WHEN entry_kind='refund' AND commission_amount IS NOT NULL THEN commission_amount ELSE 0 END) refund_amount,
-      SUM(CASE WHEN issues<>'[]' THEN 1 ELSE 0 END) issue_count
-      FROM invoice_commission_entry WHERE period=? GROUP BY staff_id,staff_name,currency ORDER BY staff_name,currency`).bind(period).all(),
-  ]);
-  return {period, ...summary, staff: staffRows.results.map(row => ({...row, net_amount: round((row.shipment_amount || 0) + (row.refund_amount || 0))}))};
+  if (status === "review") conditions.push("issues<>'[]'");
+  if (status === "accrued") conditions.push("issues='[]'");
+  addSearch(conditions, args, q);
+  return selectEntries(db, conditions, args, page, size);
 }
 
 export async function listExceptions(db, {period, type = "", q = "", page = 1, size = 30} = {}) {
   monthCheck(period);
   const conditions = ["period=?", "issues<>'[]'"], args = [period];
-  if (type === "ci") conditions.push("entry_kind='ci'");
-  if (type === "refund") conditions.push("entry_kind IN ('refund','signing_reversal')");
-  if (q) {
-    conditions.push("(order_name LIKE ? OR ci_no LIKE ? OR source_id LIKE ? OR order_id LIKE ? OR json_extract(data,'$.cn_no') LIKE ?)");
-    const search = `%${q}%`; args.push(search, search, search, search, search);
+  if (type === "shipment") conditions.push("(entry_kind<>'ci' OR EXISTS (SELECT 1 FROM json_each(issues) WHERE value GLOB 'CI*' AND value NOT GLOB 'CI 门店*'))");
+  if (type === "order") conditions.push("EXISTS (SELECT 1 FROM json_each(issues) WHERE value GLOB '*订单*' OR value GLOB '*SKU*' OR value GLOB '*首包*')");
+  if (type === "staff") conditions.push("EXISTS (SELECT 1 FROM json_each(issues) WHERE value GLOB '*销售*' OR value GLOB '*费率*' OR value GLOB 'CI 门店*')");
+  addSearch(conditions, args, q);
+  return selectEntries(db, conditions, args, page, size);
+}
+
+export async function overview(db, period) {
+  monthCheck(period);
+  const [rows, counts] = await Promise.all([
+    all(db, `WITH grouped AS (
+      SELECT staff_id,staff_name,currency,
+        CASE WHEN entry_kind='ci' THEN ci_id END ci,
+        CASE WHEN entry_kind='ci' AND order_id<>'' THEN order_id END order_no,
+        CASE WHEN entry_kind='ci' AND issues='[]' THEN base_amount ELSE 0 END base,
+        CASE WHEN entry_kind='ci' AND issues='[]' THEN commission_amount ELSE 0 END shipment,
+        CASE WHEN entry_kind='refund' AND issues='[]' THEN commission_amount ELSE 0 END refund,
+        0 signing, CASE WHEN issues<>'[]' THEN 1 ELSE 0 END review
+      FROM ${table} WHERE period=? AND staff_id<>'unassigned' AND entry_kind<>'signing_reversal'
+      UNION ALL
+      SELECT staff_id,staff_name,signing_currency,NULL,NULL,0,0,0,signing_fee,0
+      FROM ${table} WHERE period=? AND staff_id<>'unassigned' AND issues='[]' AND signing_fee<>0)
+      SELECT staff_id,MAX(staff_name) staff_name,currency,COUNT(DISTINCT ci) ci_count,COUNT(DISTINCT order_no) order_count,
+        SUM(base) base_amount,SUM(shipment) shipment_amount,SUM(refund) refund_amount,SUM(signing) signing_fee,SUM(review) issue_count
+      FROM grouped GROUP BY staff_id,currency ORDER BY staff_name,currency`, period, period),
+    one(db, `SELECT COUNT(DISTINCT CASE WHEN entry_kind='ci' AND issues='[]' THEN ci_id END) ci_count,
+      COUNT(CASE WHEN issues<>'[]' THEN 1 END) issue_count FROM ${table} WHERE period=?`, period),
+  ]);
+  const staff = rows.map(row => ({...row, net_amount: round((row.shipment_amount || 0) + (row.refund_amount || 0) + (row.signing_fee || 0))}));
+  const totalsByCurrency = new Map();
+  for (const row of staff) {
+    const entry = totalsByCurrency.get(row.currency) || {currency: row.currency, shipment_amount: 0, refund_amount: 0, signing_fee: 0, net_amount: 0};
+    for (const field of ["shipment_amount", "refund_amount", "signing_fee", "net_amount"]) entry[field] = round(entry[field] + (row[field] || 0));
+    totalsByCurrency.set(row.currency, entry);
   }
-  const where = conditions.join(" AND ");
-  const total = Number((await db.prepare(`SELECT COUNT(*) count FROM invoice_commission_entry WHERE ${where}`).bind(...args).first())?.count || 0);
-  const pages = Math.ceil(total / size), current = pages ? Math.min(Math.max(1, Number(page) || 1), pages) : 1;
-  const rows = (await db.prepare(`SELECT * FROM invoice_commission_entry WHERE ${where}
-    ORDER BY occurred_at DESC,entry_id DESC LIMIT ? OFFSET ?`).bind(...args, size, (current - 1) * size).all()).results;
-  return {items: rows.map(parseEntry), total, page: current, pages, size};
+  return {period, ci_count: counts.ci_count, issue_count: counts.issue_count, staff, totals: [...totalsByCurrency.values()]};
+}
+
+export async function monthlyTrend(db, period) {
+  monthCheck(period);
+  const start = relativeMonth(period, -11);
+  const [ready, rows, pending] = await Promise.all([
+    all(db, "SELECT period FROM invoice_refresh WHERE period BETWEEN ? AND ? AND refreshed_at IS NOT NULL", start, period),
+    all(db, `SELECT period,currency,SUM(commission_amount) total FROM ${table}
+      WHERE period BETWEEN ? AND ? AND issues='[]' AND entry_kind='ci' AND currency IS NOT NULL GROUP BY period,currency`, start, period),
+    all(db, `SELECT DISTINCT i.period FROM ${table} i JOIN invoice_refresh r ON i.period=r.period
+      WHERE i.period BETWEEN ? AND ? AND r.refreshed_at<? AND i.entry_kind='ci'
+        AND i.issues LIKE '%尚未发货或发货记录不完整%'`, start, period, Date.now() - 30 * 60_000),
+  ]);
+  const complete = new Set(ready.map(row => row.period)), recheck = new Set(pending.map(row => row.period));
+  return Array.from({length: 12}, (_, index) => {
+    const month = relativeMonth(start, index);
+    return {period: month, ready: complete.has(month), recheck: recheck.has(month), totals: complete.has(month) ? rows.filter(row => row.period === month) : []};
+  });
 }
 
 export async function commissionDetail(db, commissionId) {
-  const rows = (await db.prepare("SELECT * FROM invoice_commission_entry WHERE commission_id=? ORDER BY period,occurred_at,entry_id")
-    .bind(commissionId).all()).results.map(parseEntry);
+  const rows = (await all(db, `SELECT * FROM ${table} WHERE commission_id=? ORDER BY period,occurred_at,entry_id`, commissionId)).map(parseEntry);
   if (!rows.length) throw new AppError("未找到计提台账", 404);
-  const firstCI = rows.find(row => row.entry_kind === "ci") || rows[0];
+  const first = rows.find(row => row.entry_kind === "ci") || rows[0];
   return {
-    commission_id: commissionId, order_id: firstCI.order_id, order_name: firstCI.order_name, staff_id: firstCI.staff_id,
-    staff_name: firstCI.staff_name, order_kind: firstCI.order_kind, order_date: firstCI.order_date, entries: rows,
+    commission_id: commissionId, order_id: first.order_id, order_name: first.order_name, staff_id: first.staff_id,
+    staff_name: first.staff_name, order_kind: first.order_kind, order_date: first.order_date, entries: rows,
   };
 }
 
 export async function entriesForPeriod(db, period) {
   monthCheck(period);
-  return (await db.prepare("SELECT * FROM invoice_commission_entry WHERE period=? ORDER BY occurred_at,entry_id").bind(period).all()).results.map(parseEntry);
+  return (await all(db, `SELECT * FROM ${table} WHERE period=? ORDER BY occurred_at,entry_id`, period)).map(parseEntry);
 }
 
 export async function ciEntriesForOrders(db, orderIds) {
   if (!orderIds.length) return [];
-  return (await db.prepare(`SELECT * FROM invoice_commission_entry WHERE entry_kind='ci'
-    AND order_id IN (SELECT value FROM json_each(?)) ORDER BY occurred_at,entry_id`).bind(JSON.stringify([...new Set(orderIds)])).all()).results.map(parseEntry);
+  return (await all(db, `SELECT * FROM ${table} WHERE entry_kind='ci'
+    AND order_id IN (SELECT value FROM json_each(?)) ORDER BY occurred_at,entry_id`, JSON.stringify([...new Set(orderIds)]))).map(parseEntry);
 }

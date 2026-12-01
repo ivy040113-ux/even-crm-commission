@@ -1,12 +1,6 @@
 // Shared commission policy for CI accruals and their refund adjustments.
 // Amounts remain in the original CI currency; no payment or FX conversion is applied.
-export const COMMISSION_ENGINE_POLICY = "op-ci-created-month-accrual-v2";
-
 const round = (value, digits = 6) => Math.round((value + 1e-9) * 10 ** digits) / 10 ** digits;
-
-export function commissionId(orderId, staffId) {
-  return orderId && staffId ? `${orderId}:${staffId}` : "";
-}
 
 export function orderKindFor(orderId, firstId) {
   return orderId === firstId ? "first" : "reorder";
@@ -19,11 +13,6 @@ export function ruleAtOrderDate(staffRule, orderDate) {
   return versions.findLast(version => version.effective_at === null || version.effective_at <= orderDate);
 }
 
-export function shouldFlagUnknownSku(orderKind, sku, rule) {
-  const normalized = String(sku || "").trim();
-  return !normalized || (orderKind === "first" && !rule);
-}
-
 export function isCommissionableLine(orderKind, sku, rule) {
   const normalized = String(sku || "").trim().toUpperCase();
   if (!normalized || ["SHIPPING", "VAT", "TAX"].includes(normalized)) return false;
@@ -34,12 +23,11 @@ export function isCommissionableLine(orderKind, sku, rule) {
   return !!(rule.commissionable || (normalized === "99990006" && rule.kit_role === "reserved_frame"));
 }
 
-export function calculateCommissionTerms({base, orderKind, rule, includeSigningFee = false}) {
+export function calculateCommissionTerms({base, orderKind, rule}) {
   const rate = rule?.[orderKind === "first" ? "starter_rate" : "reorder_rate"] ?? null;
   return {
     rate,
     productCommission: base === null || base === undefined || rate === null ? null : round(base * rate),
-    signingFee: base === null || base === undefined ? null : includeSigningFee ? rule?.signing_fee || 0 : 0,
     signingCurrency: rule?.signing_fee_currency,
   };
 }

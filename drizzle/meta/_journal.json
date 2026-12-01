@@ -43,6 +43,13 @@
       "when": 1795737600005,
       "tag": "0005_invoice_accrual_only",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1795737600006,
+      "tag": "0006_monthly_ci_refresh",
+      "breakpoints": true
     }
   ]
 }

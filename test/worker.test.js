@@ -8,7 +8,7 @@ import { checkStarterKit, starterKitTemplates } from "../worker/starter-kit.js";
 
 function sqlite() {
   const db = new DatabaseSync(":memory:");
-  for (const file of ["0000_commission", "0001_live_previews", "0002_staff_visibility", "0003_order_commission_rule", "0004_unified_commission_ledger", "0005_invoice_accrual_only"]) {
+  for (const file of ["0000_commission", "0001_live_previews", "0002_staff_visibility", "0003_order_commission_rule", "0004_unified_commission_ledger", "0005_invoice_accrual_only", "0006_monthly_ci_refresh"]) {
     db.exec(readFileSync(`drizzle/${file}.sql`, "utf8"));
   }
   return {
@@ -43,7 +43,7 @@ function fixture() {
       {_id: "ce", name: "SO-CE", customer: ref("c1"), customer_type: "option_d714f6578e5", order_type: "option_regular", financial_status_1: "paid", created_time: ms(11, 4)},
       {_id: "no-ci", name: "SO-NO-CI", customer: ref("c1"), customer_type: "option_5d714f6578e", order_type: "option_regular", financial_status_1: "paid", created_time: ms(11, 5)},
     ],
-    order_details: [], sales_staff: [{_id: "s1", sales_agent: "测试销售", status: "active"}], customer: [{_id: "c1", client_name: "测试门店"}],
+    order_details: [], sales_staff: [{_id: "s1", sales_agent: "测试销售", status: "active"}], customer: [{_id: "c1", client_name: "测试门店", sales_consultant: ref("s1")}, {_id: "not-assigned", client_name: "待确认门店"}],
     commercial_invoice: [], commercial_invoice_item: [], order_fulfillment_line: [],
     after_sales_order: [
       {_id: "as1", as_id: "AS1", order: ref("reorder"), refund_status: "refunded", currency_code: "USD"},
@@ -76,8 +76,12 @@ function fixture() {
   const addCI = (id, order, created, invoiceDate, lines) => {
     data.commercial_invoice.push({_id: id, ci_no: id.toUpperCase(), order: ref(order), customer: ref("c1"), type: "order", status: "pending", currency: "USD", _createdAt: created, invoice_date: invoiceDate,
       subtotal_amount: lines.reduce((sum, line) => sum + line.amount, 0)});
-    lines.forEach((line, lineIndex) => data.commercial_invoice_item.push({_id: `${id}-item-${lineIndex}`, commercial_invoice: ref(id), order_detail: ref(line.orderLine),
-      fulfillment_line: null, quantity: line.qty || 1, unit_price: line.amount / (line.qty || 1), discount: 0, amount: line.amount}));
+    lines.forEach((line, lineIndex) => {
+      const key = `${id}-fulfillment-${lineIndex}`;
+      data.commercial_invoice_item.push({_id: `${id}-item-${lineIndex}`, commercial_invoice: ref(id), order_detail: ref(line.orderLine),
+        fulfillment_line: ref(key), quantity: line.qty || 1, unit_price: line.amount / (line.qty || 1), discount: 0, amount: line.amount});
+      data.order_fulfillment_line.push({_id: key, commercial_invoice: ref(id), fulfilled_quantity: line.qty || 1, fulfilled_at: created});
+    });
   };
   const kitLines = data.order_details.filter(line => line.order._id === "first"), firstFrame = kitLines.find(line => line.lineitem_sku === "S200M1XNAH");
   addCI("ci-first-1", "first", ms(11, 5), ms(10, 1), [{orderLine: firstFrame._id, qty: 1, amount: 100}]);
@@ -86,6 +90,16 @@ function fixture() {
   addCI("ci-missing-staff", "missing-staff", ms(11, 11), ms(11, 11), [{orderLine: "re-line-3", amount: 80}]);
   addCI("ci-multi", "multi", ms(11, 13), ms(11, 13), [{orderLine: "multi-1", amount: 50}, {orderLine: "multi-2", amount: 70}]);
   addCI("ci-ce", "ce", ms(11, 12), ms(11, 12), [{orderLine: "ce-line", amount: 60}]);
+  data.commercial_invoice.find(ci => ci._id === "ci-missing-staff").customer = ref("not-assigned");
+  data.order_fulfillment_line.find(line => line._id === "ci-multi-fulfillment-1").fulfilled_at = null;
+  for (let index = 0; index < 60; index++) {
+    data.commercial_invoice.push({_id: "ignored-ce-" + index, order: ref("ce"), customer: ref("c1"),
+      type: "order", _createdAt: ms(11, 9) + index});
+  }
+  data.customer.push({_id: "unconfigured-store", client_name: "未配置", sales_consultant: ref("s-unconfigured")});
+  addCI("ci-hidden", "reorder", ms(11, 21), ms(11, 21), [{orderLine: "re-line-1", amount: 10}]);
+  data.commercial_invoice.find(ci => ci._id === "ci-hidden").customer = ref("unconfigured-store");
+  data.commercial_invoice.push({_id: "ci-next-month", type: "order", _createdAt: Date.parse("2026-12-01T00:00:00+08:00")});
   return data;
 }
 
@@ -98,6 +112,7 @@ function dummyFetch(example) {
     assert.equal(options.headers.Authorization, "test-only-token");
     const object = endpoint.pathname.split("/").at(-2);
     assert.ok(Object.hasOwn(example, object), object);
+    if (object === "order") assert.ok(!body.select.some(field => ["financial_status_1", "paid_at"].includes(field)));
     let records = example[object].slice();
     if (body.filter) {
       const checks = body.filter.conditions.map(condition => {
@@ -136,7 +151,9 @@ function dummyFetch(example) {
   };
 }
 
-test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭环", async () => {
+test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭环", async t => {
+  let now = ms(11, 14);
+  t.mock.method(Date, "now", () => now);
   const example = fixture(), originalFetch = globalThis.fetch;
   globalThis.fetch = dummyFetch(example);
   const env = {DB: sqlite(), CRM_CLIENT_ID: "only-test-id", CRM_CLIENT_SECRET: "only-test-secret", CRM_NAMESPACE: "package_test1__c"};
@@ -149,6 +166,14 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     const {response, data} = await call(path, body);
     assert.equal(response.status, 200, JSON.stringify(data));
     return data;
+  };
+  const refresh = async (period, force = false) => {
+    let state;
+    for (let pass = 0; pass < 5; pass++) {
+      state = await get("/api/finance/refresh", {period, force: force && pass === 0});
+      if (!state.stale) return state;
+    }
+    assert.fail(`月份未就绪 ${period}: ${JSON.stringify(state)}`);
   };
   try {
     const unauthenticated = await worker.fetch(new Request("https://unit.invalid/api/health"), env);
@@ -166,10 +191,21 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     await get("/api/finance/rules/staff", {staff_id: "s1", starter_rate: .10, reorder_rate: .10, signing_fee: 500,
       signing_fee_currency: "EUR", effective_from: "2020-01-01", note: "测试费率"});
 
-    const history = await get("/api/finance/history");
-    assert.deepEqual(history.periods, ["2026-11", "2026-12"]);
+    now = ms(12, 14);
+    assert.equal((await get("/api/finance/meta")).default_period, "2026-11");
+    assert.equal((await get("/api/finance/overview")).refreshed.ready, false);
+    const partial = await get("/api/finance/refresh", {period: "2026-11"});
+    assert.equal(partial.ready, false);
+    assert.equal(partial.scanned, 60);
+    assert.equal((await get("/api/finance/accruals?period=2026-11")).total, 0, "部分刷新结果不可见");
+    await refresh("2026-11");
     const novemberOverview = await get("/api/finance/overview?period=2026-11");
-    assert.equal(novemberOverview.ci_count, 4, "多销售 CI 只计一次");
+    assert.equal(novemberOverview.ci_count, 3, "未完全发货的 CI 和未知销售不参与计提");
+    const usd = novemberOverview.staff.find(row => row.currency === "USD");
+    const eur = novemberOverview.staff.find(row => row.currency === "EUR");
+    assert.equal(usd.ci_count, 4);
+    assert.equal(usd.order_count, 3);
+    assert.equal(eur.signing_fee, 500);
     const november = await get("/api/finance/accruals?period=2026-11");
     const first1 = november.items.find(row => row.ci_id === "ci-first-1"), first2 = november.items.find(row => row.ci_id === "ci-first-2");
     const reorder = november.items.find(row => row.ci_id === "ci-reorder"), missingStaff = november.items.find(row => row.ci_id === "ci-missing-staff");
@@ -179,24 +215,45 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     assert.equal(first2.signing_fee, 0);
     assert.equal(reorder.commission_amount, 39.045);
     assert.equal(missingStaff.commission_amount, null);
-    assert.ok(missingStaff.issues.includes("订单行缺销售顾问"));
-    const multiRows = november.items.filter(row => row.ci_id === "ci-multi");
-    assert.equal(multiRows.length, 2);
-    assert.equal(multiRows.find(row => row.staff_id === "s1").commission_amount, 5);
-    assert.equal(multiRows.find(row => row.staff_id === "unassigned").commission_amount, null);
-    assert.ok(!november.items.some(row => row.order_id === "ce"));
-
+    assert.ok(missingStaff.issues.includes("CI 门店的销售归属缺失或不唯一"));
+    const multi = november.items.find(row => row.ci_id === "ci-multi");
+    assert.equal(multi.staff_id, "s1", "按 CI 门店取销售，订单商品行的销售字段与计提无关");
+    assert.equal(multi.commission_amount, null);
+    assert.equal(multi.base_amount, null);
+    assert.ok(multi.issues.some(issue => issue.includes("尚未发货")));
+    assert.ok(!november.items.some(row => row.order_id === "ce" || row.ci_id === "ci-next-month" || row.ci_id === "ci-hidden"));
+    assert.equal((await get("/api/finance/accruals?period=2026-11&status=review&q=SO-MULTI")).total, 1);
+    const trend = await get("/api/finance/trend?period=2026-11");
+    assert.equal(trend.months[0].ready, false);
+    assert.deepEqual(trend.months.at(-1).totals, [{period: "2026-11", currency: "USD", total: usd.shipment_amount}]);
+    const oldSnapshot = JSON.stringify(november.items);
+    example.order_fulfillment_line.find(line => line._id === "ci-multi-fulfillment-1").fulfilled_at = ms(12, 2);
+    assert.equal(JSON.stringify((await get("/api/finance/accruals?period=2026-11")).items), oldSnapshot);
+    now = ms(11, 14);
     await get("/api/finance/rules/staff", {staff_id: "s1", starter_rate: .20, reorder_rate: .20, signing_fee: 500,
       signing_fee_currency: "EUR", effective_from: "2026-01-01", note: "调整费率"});
     example.order.push({_id: "new-order", name: "SO-NEW", customer: ref("c1"), customer_type: "option_5d714f6578e", order_type: "option_regular", financial_status_1: "paid", created_time: ms(11, 15)});
     example.order_details.push({_id: "new-line", order: ref("new-order"), lineitem_sku: "S200M1XNAH", lineitem_title: "新订单", lineitem_quantity: 1, sales_consultant: ref("s1")});
     example.commercial_invoice.push({_id: "ci-new", ci_no: "CI-NEW", order: ref("new-order"), customer: ref("c1"), type: "order", status: "pending", currency: "USD", _createdAt: ms(11, 20), invoice_date: ms(11, 20), subtotal_amount: 200});
-    example.commercial_invoice_item.push({_id: "new-item", commercial_invoice: ref("ci-new"), order_detail: ref("new-line"), fulfillment_line: null, quantity: 1, unit_price: 200, discount: 0, amount: 200});
+    example.commercial_invoice_item.push({_id: "new-item", commercial_invoice: ref("ci-new"), order_detail: ref("new-line"), fulfillment_line: ref("new-fulfillment"), quantity: 1, unit_price: 200, discount: 0, amount: 200});
+    example.order_fulfillment_line.push({_id: "new-fulfillment", commercial_invoice: ref("ci-new"), fulfilled_quantity: 1, fulfilled_at: ms(11, 20)});
+    now = ms(12, 14);
     env.CRM_NAMESPACE = "package_test2__c";
+    const forced = await get("/api/finance/refresh", {period: "2026-11", force: true});
+    assert.equal(forced.ready, true, "刷新时保留上次已完成的结果");
+    assert.equal(forced.stale, true);
+    assert.equal(JSON.stringify((await get("/api/finance/accruals?period=2026-11")).items), oldSnapshot);
+    await refresh("2026-11");
     const recalculated = await get("/api/finance/accruals?period=2026-11");
     assert.equal(recalculated.items.find(row => row.ci_id === "ci-reorder").rate, .10, "已计提订单保留原费率快照");
     assert.equal(recalculated.items.find(row => row.ci_id === "ci-new").rate, .20, "新订单按订单日期适用新版本");
 
+    const late = recalculated.items.find(row => row.ci_id === "ci-multi");
+    assert.equal(late.period, "2026-11");
+    assert.equal(late.data.shipped_at, ms(12, 2));
+    assert.equal(late.commission_amount, 12);
+    assert.equal((await get("/api/finance/rules/staff/history?staff_id=s1")).items[0].before.reorder_rate, .10);
+    await refresh("2026-12");
     const december = await get("/api/finance/accruals?period=2026-12&type=ignored&kind=refund");
     const refund = december.items.find(row => row.source_id === "rd1"), unmatched = december.items.find(row => row.source_id === "rd2");
     assert.equal(refund.commission_amount, -10.07);
@@ -205,13 +262,13 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     assert.equal(refund.data.credit_note_status, "used");
     assert.equal(unmatched.commission_amount, null);
     assert.equal(unmatched.staff_id, "unassigned");
-    assert.match(unmatched.issues[0], /未找到原 CI/);
+    assert.match(unmatched.issues[0], /未找到有效原 CI/);
 
     const overview = await get("/api/finance/overview?period=2026-12");
     assert.equal(overview.totals[0].refund_amount, -10.07);
     assert.equal(overview.totals[0].net_amount, -10.07);
-    assert.equal(overview.issue_count, 1);
-    const exceptions = await get("/api/finance/exceptions?period=2026-12&type=refund");
+    assert.equal(overview.issue_count, 2);
+    const exceptions = await get("/api/finance/exceptions?period=2026-12&type=shipment&q=CN-NO-CI");
     assert.equal(exceptions.total, 1);
     assert.equal((await get("/api/finance/exceptions?period=2026-12&q=CN-NO-CI")).total, 1);
     const ledger = await get(`/api/finance/commissions/${encodeURIComponent("reorder:s1")}`);
@@ -224,7 +281,7 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     if (process.env.TEST_EXPORT_PATH) writeFileSync(process.env.TEST_EXPORT_PATH, exportedBuffer);
     const files = unzipSync(exportedBuffer);
     const workbook = strFromU8(files["xl/workbook.xml"]);
-    for (const name of ["月度汇总", "统一计提台账", "CI商品明细", "退款冲减"]) assert.match(workbook, new RegExp(name));
+    for (const name of ["月度汇总", "统一计提台账", "CI商品明细", "退款冲减", "待复核"]) assert.match(workbook, new RegExp(name));
     for (const route of ["/api/finance/settlements?period=2026-11", "/api/finance/fx", "/api/finance/payments"]) {
       const {response} = await call(route); assert.equal(response.status, 404);
     }
@@ -241,6 +298,7 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
         description: original.lineitem_title, qty: item.quantity, unit_price: item.unit_price, refund_amount: item.amount, _createdAt: ms(12, 10)});
     }
     env.CRM_NAMESPACE = "package_test3__c";
+    await refresh("2026-12", true);
     const fullRefund = await get("/api/finance/accruals?period=2026-12&kind=refund");
     const reversal = fullRefund.items.find(row => row.entry_kind === "signing_reversal");
     assert.equal(reversal.signing_fee, -500);
@@ -269,7 +327,7 @@ test("首包英文和法文折页分别校验，4+6 与 4+11+1 数量明确", ()
 
 test("迁移清单完整，新增台账迁移可重复执行", () => {
   const journal = JSON.parse(readFileSync("drizzle/meta/_journal.json", "utf8"));
-  assert.deepEqual(journal.entries.map(entry => entry.tag), ["0000_commission", "0001_live_previews", "0002_staff_visibility", "0003_order_commission_rule", "0004_unified_commission_ledger", "0005_invoice_accrual_only"]);
+  assert.deepEqual(journal.entries.map(entry => entry.tag), ["0000_commission", "0001_live_previews", "0002_staff_visibility", "0003_order_commission_rule", "0004_unified_commission_ledger", "0005_invoice_accrual_only", "0006_monthly_ci_refresh"]);
   const db = new DatabaseSync(":memory:");
   for (const file of journal.entries.slice(0, 4)) db.exec(readFileSync(`drizzle/${file.tag}.sql`, "utf8"));
   for (let pass = 0; pass < 2; pass++) {

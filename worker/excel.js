@@ -31,27 +31,41 @@ function workbookBuffer(sheets) {
   return zipSync(files, {level: 6});
 }
 
+const state = row => row.issues.length ? "待复核" : row.entry_kind === "ci" ? "已计提" : "已冲减";
+const orderType = row => ({first: "首包", reorder: "Reorder"}[row.order_kind] || "");
+
 export function accrualWorkbook(period, entries, summary) {
-  const totals = summary.totals.map(row => ({类别: "商品佣金", 期间: period, 币种: row.currency, 有效计提CI数: Number(row.ci_count || 0),
-    发货计提: Number(row.shipment_amount || 0), 退款冲减: Number(row.refund_amount || 0), 净计提: Number(row.net_amount || 0), 异常记录: Number(row.issue_count || 0)}));
-  const signing = summary.signing.map(row => ({类别: "签约费", 期间: period, 币种: row.currency, 有效计提CI数: null,
-    发货计提: null, 退款冲减: null, 净计提: null, 签约费计提: Number(row.accrued || 0), 签约费冲回: Number(row.reversed || 0), 签约费净额: Number(row.net || 0), 异常记录: null}));
-  const ledger = entries.map(row => ({记录类型: kind(row.entry_kind), 期间: row.period, 发生时间: time(row.occurred_at), 订单号: row.order_name || row.order_id,
-    CI号: row.ci_no || "", 销售: row.staff_name || "", 首复购: row.order_kind || "", 币种: row.currency || "", 计提基数: row.base_amount,
-    费率: row.rate, 商品佣金: row.commission_amount, 签约费: row.signing_fee, 签约费币种: row.signing_currency || "", 规则版本: row.rule_version || "",
-    异常: (row.issues || []).join("；"), 来源ID: row.source_id, 佣金台账ID: row.commission_id}));
+  const monthly = summary.staff.map(row => ({
+    月份: period, 销售: row.staff_name, 币种: row.currency, CI数: row.ci_count, 订单数: row.order_count,
+    计佣基数: row.base_amount, 商品计提: row.shipment_amount, 退款冲减: row.refund_amount, 签约费净额: row.signing_fee,
+    净计提: row.net_amount, 待复核: row.issue_count,
+  }));
+  const ledger = entries.map(row => ({
+    类型: kind(row.entry_kind), 月份: row.period, 创建时间: time(row.occurred_at), 发货时间: time(row.data.shipped_at),
+    CI号: row.ci_no, 订单号: row.order_name || row.order_id, 门店: row.data.store_name, 销售: row.staff_name, 首复购: orderType(row),
+    币种: row.currency, 计佣基数: row.base_amount, 费率: row.rate, 商品佣金: row.commission_amount,
+    签约费: row.signing_fee, 签约费币种: row.signing_currency, 状态: state(row), 规则版本: row.rule_version,
+    待复核原因: row.issues.join("；"), 来源ID: row.source_id, 计提ID: row.entry_id,
+  }));
   const lines = entries.filter(row => row.entry_kind === "ci").flatMap(row => (row.data.lines || []).map(line => ({
-    期间: row.period, CI号: row.ci_no || "", 订单号: row.order_name || row.order_id, 销售: row.staff_name || "", SKU: line.sku || "", 商品: line.title || "",
-    发货数量: line.qty, 折后金额: line.amount, 币种: row.currency || "", 是否计佣: line.included ? "是" : "否", 费率: row.rate,
-    原订单行ID: line.order_line_id || "", CI商品行ID: line.ci_item_id || ""})));
-  const refunds = entries.filter(row => row.entry_kind !== "ci").map(row => ({类型: kind(row.entry_kind), 冲减期间: row.period,
-    CreditNote: row.data.cn_no || "", 订单号: row.order_name || row.order_id, 原CI: row.ci_no || "", 原销售: row.staff_name || "",
-    退款SKU: row.data.refund_sku || "", 原SKU: row.data.original_sku || "", 匹配方式: row.data.match_method || "", 冲减基数: row.base_amount,
-    商品佣金冲减: row.commission_amount, 签约费冲回: row.signing_fee, 币种: row.currency || "", 异常: (row.issues || []).join("；"), 原CI台账ID: row.data.original_ci_entry_id || ""}));
+    月份: row.period, CI号: row.ci_no, 订单号: row.order_name || row.order_id, 销售: row.staff_name, SKU: line.sku, 商品: line.title,
+    原订单数量: line.order_qty, 发货数量: line.qty, 单价: line.price, 折扣: line.discount, 折后金额: line.amount, 币种: row.currency,
+    是否计佣: line.included ? "是" : "否", 计佣说明: line.reason, 费率: row.rate,
+    原订单行ID: line.order_line_id, CI商品行ID: line.ci_item_id,
+  })));
+  const refunds = entries.filter(row => row.entry_kind !== "ci").map(row => ({
+    类型: kind(row.entry_kind), 月份: row.period, CreditNote: row.data.cn_no, 订单号: row.order_name || row.order_id,
+    原CI: row.ci_no, 销售: row.staff_name, 退款SKU: row.data.refund_sku, 原SKU: row.data.original_sku, 匹配方式: row.data.match_method,
+    冲减基数: row.base_amount, 商品佣金冲减: row.commission_amount, 币种: row.currency,
+    签约费冲回: row.signing_fee, 签约费币种: row.signing_currency, 状态: state(row), 原CI台账ID: row.data.original_ci_entry_id,
+  }));
+  const exceptions = ledger.filter(row => row.状态 === "待复核");
+  const ledgerHeaders = ["类型","月份","创建时间","发货时间","CI号","订单号","门店","销售","首复购","币种","计佣基数","费率","商品佣金","签约费","签约费币种","状态","规则版本","待复核原因","来源ID","计提ID"];
   return {buffer: workbookBuffer({
-    "月度汇总": {rows: [...totals, ...signing], headers: ["类别","期间","币种","有效计提CI数","发货计提","退款冲减","净计提","签约费计提","签约费冲回","签约费净额","异常记录"]},
-    "统一计提台账": {rows: ledger, headers: ["记录类型","期间","发生时间","订单号","CI号","销售","首复购","币种","计提基数","费率","商品佣金","签约费","签约费币种","规则版本","异常","来源ID","佣金台账ID"]},
-    "CI商品明细": {rows: lines, headers: ["期间","CI号","订单号","销售","SKU","商品","发货数量","折后金额","币种","是否计佣","费率","原订单行ID","CI商品行ID"]},
-    "退款冲减": {rows: refunds, headers: ["类型","冲减期间","CreditNote","订单号","原CI","原销售","退款SKU","原SKU","匹配方式","冲减基数","商品佣金冲减","签约费冲回","币种","异常","原CI台账ID"]},
+    "月度汇总": {rows: monthly, headers: ["月份","销售","币种","CI数","订单数","计佣基数","商品计提","退款冲减","签约费净额","净计提","待复核"]},
+    "统一计提台账": {rows: ledger, headers: ledgerHeaders},
+    "CI商品明细": {rows: lines, headers: ["月份","CI号","订单号","销售","SKU","商品","原订单数量","发货数量","单价","折扣","折后金额","币种","是否计佣","计佣说明","费率","原订单行ID","CI商品行ID"]},
+    "退款冲减": {rows: refunds, headers: ["类型","月份","CreditNote","订单号","原CI","销售","退款SKU","原SKU","匹配方式","冲减基数","商品佣金冲减","币种","签约费冲回","签约费币种","状态","原CI台账ID"]},
+    "待复核": {rows: exceptions, headers: ledgerHeaders},
   }), fileName: `发票佣金计提_${period}.xlsx`};
 }
