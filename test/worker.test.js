@@ -188,7 +188,8 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     const html = await htmlResponse.text();
     assert.match(htmlResponse.headers.get("Content-Security-Policy"), /object-src 'none'/);
     for (const label of ["总览", "发票佣金计提", "异常中心", "销售与 SKU 规则"]) assert.match(html, new RegExp(label));
-    assert.doesNotMatch(html, /data-tab="settlements"|data-tab="orders"|汇率管理|id="btnRefresh"/);
+    assert.match(html, /id="btnRefresh"[^>]*>.*刷新数据<\/button>/);
+    assert.doesNotMatch(html, /data-tab="settlements"|data-tab="orders"|汇率管理/);
     await get("/api/finance/rules/staff", {staff_id: "s1", starter_rate: .10, reorder_rate: .10, signing_fee: 500,
       signing_fee_currency: "EUR", effective_from: "2020-01-01", note: "测试费率"});
 

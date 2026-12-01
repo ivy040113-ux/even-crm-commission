@@ -46,6 +46,7 @@ const ENTRY_KIND = {ci: "CI 发货计提", refund: "退款冲减", signing_rever
 const ORDER_KIND = {first: "首包", reorder: "Reorder"};
 let statusTimer;
 let periodObserver = 0;
+const manualRefreshes = new Set();
 const state = {trend: [], tab: "dashboard", period: null, meta: {staff: [], periods: []}, accrualPage: 1, accrualPages: 0,
   exceptionPage: 1, exceptionPages: 0, rowMap: new Map(), staffRules: [], staffDirectory: [], skuRules: []};
 
@@ -91,6 +92,7 @@ async function activate(tab) {
   $$(".tab-panel").forEach(panel => panel.classList.toggle("active", panel.dataset.panel === tab));
   $("#pageTitle").textContent = TITLES[tab];
   $("#periodPicker").classList.toggle("hidden", tab === "rules");
+  $("#btnRefresh").classList.toggle("hidden", tab === "rules");
   $("#syncStatus").hidden = true;
   history.replaceState(null, "", `#${tab}`);
   await guard(openPeriod);
@@ -352,6 +354,7 @@ function showSyncProgress(period, progress) {
 async function openPeriod() {
   const period = state.period, observer = ++periodObserver;
   clearTimeout(statusTimer);
+  $("#btnRefresh").disabled = manualRefreshes.has(period);
   $("#syncStatus").hidden = true;
   await loadCurrent();
   if (observer !== periodObserver || state.tab === "rules") return;
@@ -367,7 +370,7 @@ async function openPeriod() {
       if (changed || (!previous && progress.preview)) await loadCurrent();
       else if (previous && state.tab === "dashboard") await loadTrend(period);
       if (observer !== periodObserver) return;
-      if (progress.stale || !progress.ready) showSyncProgress(period, progress);
+      if (progress.stale || !progress.ready || manualRefreshes.has(period)) showSyncProgress(period, progress);
       else $("#syncStatus").hidden = true;
       previous = progress;
       if (progress.stale) delay = 6000;
@@ -377,6 +380,24 @@ async function openPeriod() {
     statusTimer = setTimeout(readStatus, delay);
   };
   void readStatus();
+}
+
+async function refreshCurrentMonth() {
+  const period = state.period;
+  if (!period || manualRefreshes.has(period)) return;
+  manualRefreshes.add(period);
+  $("#btnRefresh").disabled = true;
+  showSyncProgress(period, {});
+  try {
+    await api("/api/finance/refresh", {method: "POST", body: {period, force: true}});
+  } catch (error) {
+    if (state.period === period) $("#syncStatus").hidden = true;
+    throw error;
+  } finally {
+    manualRefreshes.delete(period);
+    if (state.period === period) $("#btnRefresh").disabled = false;
+  }
+  if (state.period === period && state.tab !== "rules") await openPeriod();
 }
 
 document.addEventListener("click", event => {
@@ -419,6 +440,7 @@ $("#globalPeriod").addEventListener("change", () => guard(async () => {
   if (!$("#globalPeriod").value) { $("#globalPeriod").value = state.period; return; }
   state.period = $("#globalPeriod").value; state.accrualPage = 1; state.exceptionPage = 1; await openPeriod();
 }));
+$("#btnRefresh").addEventListener("click", () => guard(refreshCurrentMonth));
 $("#trendCurrency").addEventListener("change", renderTrend);
 $("#accrualState").addEventListener("change", () => guard(() => { state.accrualPage = 1; return loadAccruals(); }));
 $("#accrualSearch").addEventListener("keydown", event => { if (event.key === "Enter") guard(() => { state.accrualPage = 1; return loadAccruals(); }); });
