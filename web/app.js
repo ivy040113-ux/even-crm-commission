@@ -252,9 +252,9 @@ async function loadExceptions() {
   $('[data-action="exceptions-prev"]').disabled = data.page <= 1;
   $('[data-action="exceptions-next"]').disabled = data.page >= data.pages;
   setStatus("#exceptionFreshness", data.refreshed);
-  const rows = items.map(row => `<tr><td>${entryKindTag(row.entry_kind)}</td><td><button class="btn btn-mini" data-action="open-entry" data-id="${esc(row.entry_id)}">${esc(row.order_name || row.order_id)}</button><div class="tiny">${esc(row.ci_no || row.data.cn_no || "—")}</div></td>
+  const rows = items.map(row => `<tr><td><button class="btn btn-mini" data-action="open-entry" data-id="${esc(row.entry_id)}">${esc(row.order_name || row.order_id)}</button><div class="tiny">${esc(row.ci_no || row.data.cn_no || "—")}</div></td>
     <td>${esc(row.staff_name || "—")}</td><td><details class="issue-details"><summary>${row.issues.length} 项原因</summary><ul>${row.issues.map(issue => `<li>${esc(issue)}</li>`).join("")}</ul></details></td><td>${dateTime(row.occurred_at)}</td></tr>`).join("");
-  $("#exceptionsTable").innerHTML = `<thead><tr><th>来源</th><th>订单 / 单据</th><th>销售</th><th>异常原因</th><th>创建时间</th></tr></thead><tbody>${rows || emptyRow(5, data.refreshed.ready ? "本月暂无异常" : "等待更多数据…")}</tbody>`;
+  $("#exceptionsTable").innerHTML = `<thead><tr><th>订单 / 单据</th><th>销售</th><th>异常原因</th><th>创建时间</th></tr></thead><tbody>${rows || emptyRow(4, data.refreshed.ready ? "本月暂无异常" : "等待更多数据…")}</tbody>`;
 }
 
 async function loadStaffRules() {
