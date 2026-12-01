@@ -4,7 +4,7 @@ import { calculateRefunds } from "./refunds.js";
 import { completeInvoiceMonth, serializeEntries } from "./ledger.js";
 import { one, run, statement } from "./rules.js";
 
-const pageSize = 60;
+const pageSize = 100;
 const leaseMs = 120_000;
 const maxAge = 10 * 60_000;
 export const defaultPeriod = () => relativeMonth(currentMonth(), -1);
@@ -15,7 +15,9 @@ export async function refreshInfo(db, period) {
     (SELECT COALESCE(MAX(id),0) FROM audit) revision FROM invoice_refresh WHERE period=?`, period);
   const ready = !!row?.refreshed_at;
   const stale = !ready || !!row.run_id || row.completed_revision !== row.revision || row.refreshed_at < Date.now() - maxAge;
-  return {period, ready, stale, refreshed_at: row?.refreshed_at || null, scanned: Math.max(0, row?.offset || 0)};
+  const phase = row?.run_id ? (row.offset < 0 ? "refunds" : "invoices") : null;
+  const preview = !ready && (phase === "refunds" || (row?.offset || 0) > 0);
+  return {period, ready, stale, phase, preview, refreshed_at: row?.refreshed_at || null, scanned: Math.max(0, row?.offset || 0)};
 }
 
 export async function refreshPeriod(crm, db, period, force = false) {

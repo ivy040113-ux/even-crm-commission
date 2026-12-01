@@ -144,13 +144,13 @@ export function makeCRM(env, {fresh = false} = {}) {
   return {
     async query(object, options = {}) {
       const { select=fields[object], conditions=[], expression=conditions.map((_,i)=>i+1).join(" AND "), orderBy=[],
-        offset=0, size=pageSize, count=false } = options;
+        offset=0, size=pageSize, count=false, cacheMs=45000 } = options;
       const body = {select,offset,page_size:size,need_total_count:count,query_deleted_record:false,use_page_token:false};
       if (conditions.length) body.filter={conditions,expression};
       if (orderBy.length) body.order_by=orderBy;
       const key = namespace+object+JSON.stringify(body);
       const cached = memo.get(key);
-      if (!fresh && cached?.until > Date.now()) return cached.data;
+      if (!fresh && cacheMs && cached?.until > Date.now()) return cached.data;
       let response;
       for (let attempt=0; attempt<3; attempt++) {
         response=await fetchJson(`${base}/v1/data/namespaces/${namespace}/objects/${object}/records_query`,
@@ -163,9 +163,9 @@ export function makeCRM(env, {fresh = false} = {}) {
         throw new AppError(`飞书 CRM 查询失败 (${object}${code ? " / "+code : ""})`,502);
       }
       const data={items:response.data?.items||[],total:response.data?.total_count??response.data?.total??null};
-      if (!fresh) {
-        if (memo.size>=80) memo.delete(memo.keys().next().value);
-        memo.set(key,{data,until:Date.now()+45000});
+      if (!fresh && cacheMs) {
+        if (memo.size>=240) memo.delete(memo.keys().next().value);
+        memo.set(key,{data,until:Date.now()+cacheMs});
       }
       return data;
     },

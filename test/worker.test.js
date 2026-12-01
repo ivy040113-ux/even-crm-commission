@@ -92,7 +92,7 @@ function fixture() {
   addCI("ci-ce", "ce", ms(11, 12), ms(11, 12), [{orderLine: "ce-line", amount: 60}]);
   data.commercial_invoice.find(ci => ci._id === "ci-missing-staff").customer = ref("not-assigned");
   data.order_fulfillment_line.find(line => line._id === "ci-multi-fulfillment-1").fulfilled_at = null;
-  for (let index = 0; index < 60; index++) {
+  for (let index = 0; index < 100; index++) {
     data.commercial_invoice.push({_id: "ignored-ce-" + index, order: ref("ce"), customer: ref("c1"),
       type: "order", _createdAt: ms(11, 9) + index});
   }
@@ -196,8 +196,14 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     assert.equal((await get("/api/finance/overview")).refreshed.ready, false);
     const partial = await get("/api/finance/refresh", {period: "2026-11"});
     assert.equal(partial.ready, false);
-    assert.equal(partial.scanned, 60);
-    assert.equal((await get("/api/finance/accruals?period=2026-11")).total, 0, "部分刷新结果不可见");
+    assert.equal(partial.scanned, 100);
+    const preview = await get("/api/finance/accruals?period=2026-11");
+    assert.equal(preview.refreshed.preview, true);
+    assert.equal(preview.items[0].provisional, 1, "首次读取时显示明确标记的阶段数据");
+    assert.equal((await get("/api/finance/overview?period=2026-11")).ci_count, 2);
+    const earlyExport = await worker.fetch(new Request("https://unit.invalid/api/finance/export?period=2026-11",
+      {headers: {"oai-authenticated-user-id": "owner-test"}}), env);
+    assert.equal(earlyExport.status, 409);
     await refresh("2026-11");
     const novemberOverview = await get("/api/finance/overview?period=2026-11");
     assert.equal(novemberOverview.ci_count, 3, "未完全发货的 CI 和未知销售不参与计提");

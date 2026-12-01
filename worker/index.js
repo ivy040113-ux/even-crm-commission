@@ -60,7 +60,7 @@ export default {
       if (mutating && origin && origin !== url.origin) return response({error: "请求来源无效"}, 403);
       if (!mutating && method !== "GET") return response({error: "请求方法不可用"}, 405);
       if (!env.DB) throw new AppError("站点云数据库尚未绑定", 503);
-      const crm = makeCRM(env, {fresh: mutating});
+      const crm = makeCRM(env, {fresh: mutating && path !== "/api/finance/refresh"});
       if (path === "/api/health" && method === "GET") return response({ok: true, has_credentials: configured(env), source: "飞书 CRM API", model: "invoice-accrual-only"});
       if (path === "/api/finance/meta" && method === "GET") {
         const current = currentMonth();
@@ -71,7 +71,8 @@ export default {
       if (path === "/api/finance/status" && method === "GET") return response(await refreshInfo(env.DB, periodOf(url)));
       if (path === "/api/finance/refresh" && method === "POST") {
         const body = await request.json();
-        return response(await refreshPeriod(crm, env.DB, body.period || defaultPeriod(), body.force === true));
+        const refreshCRM = body.force === true ? makeCRM(env, {fresh: true}) : crm;
+        return response(await refreshPeriod(refreshCRM, env.DB, body.period || defaultPeriod(), body.force === true));
       }
       if (path === "/api/finance/overview" && method === "GET") {
         const period = periodOf(url), refreshed = await refreshInfo(env.DB, period);

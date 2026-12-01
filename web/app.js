@@ -67,7 +67,8 @@ function groupedMoney(rows, field, currencyField = "currency") {
 }
 function setStatus(selector, refreshed) {
   const element = $(selector);
-  element.textContent = refreshed?.refreshed_at ? `更新于 ${dateTime(refreshed.refreshed_at)}` : "";
+  element.textContent = refreshed?.refreshed_at ? `更新于 ${dateTime(refreshed.refreshed_at)}`
+    : refreshed?.preview ? "阶段结果，整月数据仍在更新" : "";
   element.hidden = !element.textContent;
 }
 
@@ -105,13 +106,14 @@ async function loadCurrent() {
 async function loadDashboard() {
   const period = state.period, data = await api(`/api/finance/overview?${qs({period})}`);
   if (state.period !== period || state.tab !== "dashboard") return;
+  const available = data.refreshed.ready || data.refreshed.preview;
   const tiles = [
-    ["有效 CI", data.refreshed.ready ? fmt(data.ci_count, 0) : "—", ""],
-    ["商品计提", data.refreshed.ready ? groupedMoney(data.totals, "shipment_amount") : "—", "accent"],
-    ["退款冲减", data.refreshed.ready ? groupedMoney(data.totals, "refund_amount") : "—", ""],
-    ["签约费净额", data.refreshed.ready ? groupedMoney(data.totals, "signing_fee") : "—", ""],
-    ["净计提", data.refreshed.ready ? groupedMoney(data.totals, "net_amount") : "—", "accent"],
-    ["待复核", data.refreshed.ready ? fmt(data.issue_count, 0) : "—", data.issue_count ? "warn" : ""],
+    ["有效 CI", available ? fmt(data.ci_count, 0) : "—", ""],
+    ["商品计提", available ? groupedMoney(data.totals, "shipment_amount") : "—", "accent"],
+    ["退款冲减", available ? groupedMoney(data.totals, "refund_amount") : "—", ""],
+    ["签约费净额", available ? groupedMoney(data.totals, "signing_fee") : "—", ""],
+    ["净计提", available ? groupedMoney(data.totals, "net_amount") : "—", "accent"],
+    ["待复核", available ? fmt(data.issue_count, 0) : "—", data.issue_count ? "warn" : ""],
   ];
   $("#dashboardTiles").innerHTML = tiles.map(([label, value, style]) => `<div class="tile ${style}"><div class="label">${esc(label)}</div><div class="value ${String(value).length > 18 ? "small" : ""}">${esc(value)}</div></div>`).join("");
   setStatus("#dashboardFreshness", data.refreshed);
@@ -160,7 +162,8 @@ async function loadAccruals() {
   if (state.period !== period || state.accrualPage !== requested || $("#accrualStaff").value !== staff || $("#accrualKind").value !== kind || $("#accrualState").value !== status || $("#accrualSearch").value.trim() !== q) return;
   state.accrualPage = data.page; state.accrualPages = data.pages;
   const items = registerRows(data.items);
-  $("#accrualCount").textContent = `共 ${data.total} 条`;
+  $("#accrualCount").textContent = `${data.refreshed.ready ? "共" : "已读取"} ${data.total} 条`;
+  $('[data-action="export-period"]').disabled = !data.refreshed.ready;
   $("#accrualPage").textContent = `第 ${data.pages ? data.page : 0} / ${data.pages} 页`;
   $('[data-action="accruals-prev"]').disabled = data.page <= 1;
   $('[data-action="accruals-next"]').disabled = data.page >= data.pages;
@@ -180,7 +183,7 @@ async function loadAccruals() {
 
 function kitReviewBox(row) {
   const check = row.data.kit_check;
-  if (!check?.code || !row.issues.includes("首包配置待复核")) return "";
+  if (row.provisional || !check?.code || !row.issues.includes("首包配置待复核")) return "";
   return `<div class="review-box"><strong>首包配置复核</strong><div class="review-actions">
     <label>结论<select id="kitResolution" class="input">${check.code === "kit_scope_review" ? '<option value="non_kit">确认无需套装校验</option>' : ""}<option value="special">批准按特殊首包计提</option></select></label>
     <label>复核备注<input id="kitReviewNote" class="input" placeholder="必填，记录判断依据" /></label>
@@ -208,7 +211,7 @@ function openEntry(id) {
       ["原 CI 台账", row.data.original_ci_entry_id], ["原订单行", row.data.original_order_line_id]].map(([label, value]) => `<div class="info-item"><label>${esc(label)}</label><div class="wrap">${esc(value || "—")}</div></div>`).join("")}</div>` : "";
   openDrawer(row.ci_no || row.data.cn_no || row.order_name || "计提详情", `<div class="drawer-section"><div class="info-grid">${info}</div>
     ${formula ? `<p class="card-sub">${formula}</p>` : ""}
-    <button class="btn btn-mini" data-action="open-commission" data-id="${esc(row.commission_id)}">查看订单与销售完整台账</button></div>
+    ${row.provisional ? "" : `<button class="btn btn-mini" data-action="open-commission" data-id="${esc(row.commission_id)}">查看订单与销售完整台账</button>`}</div>
     ${row.issues.length ? `<div class="drawer-section">${issueTags(row.issues)}</div>` : ""}${refundInfo}${kitReviewBox(row)}
     ${differences ? `<div class="drawer-section"><h3>首包数量差异</h3><div class="table-wrap"><table><thead><tr><th>SKU</th><th class="num">要求</th><th class="num">订单</th></tr></thead><tbody>${differences}</tbody></table></div></div>` : ""}
     ${lines ? `<div class="drawer-section"><h3>CI 商品明细</h3><div class="table-wrap"><table><thead><tr><th>SKU / 商品</th><th class="num">订单数量</th><th class="num">发货数量</th><th class="num">单价</th><th class="num">折扣</th><th class="num">折后金额</th><th>计佣原因</th><th>原订单行 ID</th></tr></thead><tbody>${lines}</tbody></table></div></div>` : ""}`);
@@ -242,14 +245,14 @@ async function loadExceptions() {
   if (state.period !== period || state.exceptionPage !== page || $("#exceptionType").value !== type || $("#exceptionSearch").value.trim() !== q) return;
   state.exceptionPages = data.pages; state.exceptionTotal = data.total;
   const items = registerRows(data.items);
-  $("#exceptionsCount").textContent = `共 ${data.total} 条`;
+  $("#exceptionsCount").textContent = `${data.refreshed.ready ? "共" : "已发现"} ${data.total} 条`;
   $("#exceptionsPage").textContent = `第 ${data.pages ? data.page : 0} / ${data.pages} 页`;
   $('[data-action="exceptions-prev"]').disabled = data.page <= 1;
   $('[data-action="exceptions-next"]').disabled = data.page >= data.pages;
   setStatus("#exceptionFreshness", data.refreshed);
   const rows = items.map(row => `<tr><td>${entryKindTag(row.entry_kind)}</td><td><button class="btn btn-mini" data-action="open-entry" data-id="${esc(row.entry_id)}">${esc(row.order_name || row.order_id)}</button><div class="tiny">${esc(row.ci_no || row.data.cn_no || "—")}</div></td>
     <td>${esc(row.staff_name || "—")}</td><td><details class="issue-details"><summary>${row.issues.length} 项原因</summary><ul>${row.issues.map(issue => `<li>${esc(issue)}</li>`).join("")}</ul></details></td><td>${dateTime(row.occurred_at)}</td></tr>`).join("");
-  $("#exceptionsTable").innerHTML = `<thead><tr><th>来源</th><th>订单 / 单据</th><th>销售</th><th>异常原因</th><th>创建时间</th></tr></thead><tbody>${rows || emptyRow(5, "本月暂无异常")}</tbody>`;
+  $("#exceptionsTable").innerHTML = `<thead><tr><th>来源</th><th>订单 / 单据</th><th>销售</th><th>异常原因</th><th>创建时间</th></tr></thead><tbody>${rows || emptyRow(5, data.refreshed.ready ? "本月暂无异常" : "等待更多数据…")}</tbody>`;
 }
 
 async function loadStaffRules() {
@@ -335,6 +338,15 @@ async function reviewKit(button) {
   closeDrawer(); toast("首包复核结果已保存"); await openPeriod();
 }
 
+function showSyncProgress(period, progress) {
+  if (state.period !== period || state.tab === "rules") return;
+  const status = $("#syncStatus");
+  const message = progress.phase === "refunds" ? "CI 已读取，正在核对退款"
+    : progress.scanned ? `已读取 ${fmt(progress.scanned, 0)} 张 CI，正在继续读取` : "正在读取 CI";
+  status.textContent = `${period} · ${message}`;
+  status.hidden = false;
+}
+
 function preparePeriod(period, force = false) {
   if (activeRefreshes.has(period)) return activeRefreshes.get(period);
   const promise = (async () => {
@@ -343,6 +355,10 @@ function preparePeriod(period, force = false) {
       const previous = progress;
       progress = await api("/api/finance/refresh", {method: "POST", body: {period, force}});
       force = false;
+      if (progress.stale && state.period === period && state.tab !== "rules") {
+        showSyncProgress(period, progress);
+        if (progress.preview && (progress.scanned !== previous.scanned || progress.phase !== previous.phase)) await loadCurrent();
+      }
       if (progress.stale && progress.scanned === previous.scanned) await new Promise(resolve => setTimeout(resolve, 600));
     }
     return progress;
@@ -376,8 +392,7 @@ async function openPeriod(force = false) {
   const info = await api("/api/finance/status?" + qs({period}));
   if (state.period !== period || state.tab === "rules") return;
   if (info.stale || force) {
-    status.textContent = `正在更新 ${period} 的 CI 与退款…`;
-    status.hidden = false;
+    showSyncProgress(period, info);
     try {
       await preparePeriod(period, force);
       if (state.period === period && state.tab !== "rules") await loadCurrent();

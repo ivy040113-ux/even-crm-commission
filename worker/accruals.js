@@ -27,7 +27,7 @@ function groupByReference(rows, field) {
 export async function invoicePage(crm, period, offset, size) {
   monthCheck(period);
   const conditions = [condition("commercial_invoice", "type", "order"), ...monthFilter("_createdAt", period, "commercial_invoice")];
-  return crm.query("commercial_invoice", {conditions, orderBy: ordering, offset, size});
+  return crm.query("commercial_invoice", {conditions, orderBy: ordering, offset, size, cacheMs: 0});
 }
 
 function shipmentLines(ci, items, originals, shipments, rule, orderKind) {
@@ -70,35 +70,57 @@ export async function calculateAccruals(crm, db, input) {
   const cis = input.filter(active);
   if (!cis.length) return [];
   const sourceOrderIds = ids(cis.map(ci => reference(ci.order)));
-  const [orderRows, rule, reviews, snapshots, priorEntries] = await Promise.all([
+  const [orderRows, rule, initialStores, priorEntries] = await Promise.all([
     crm.related("order", "_id", sourceOrderIds, {lookup: false}), rules(crm, db),
-    reviewsForOrders(db, sourceOrderIds), orderRuleSnapshots(db, sourceOrderIds), ciEntriesForOrders(db, sourceOrderIds),
+    crm.related("customer", "_id", ids(cis.flatMap(ci => references(ci.customer))), {lookup: false}),
+    ciEntriesForOrders(db, sourceOrderIds),
   ]);
-  const sourceOrders = byId(orderRows);
+  const sourceOrders = byId(orderRows), customerRows = byId(initialStores);
+  const historical = new Map(priorEntries.filter(row => !row.issues.length && row.data.attribution === "ci_store").map(row => [row.ci_id, row]));
   const scoped = cis.filter(ci => {
     const order = sourceOrders.get(reference(ci.order));
-    return !order || !order.customer_type || inScope(order);
+    if (order?.customer_type && !inScope(order)) return false;
+    const storeIds = ids(references(ci.customer));
+    const store = storeIds.length === 1 ? customerRows.get(storeIds[0]) : null;
+    const sellers = ids(references(store?.sales_consultant));
+    const staffId = historical.get(reference(ci._id))?.staff_id || (sellers.length === 1 ? sellers[0] : null);
+    return !staffId || rule.staffVersions.has(staffId);
   });
-  const customers = ids(orderRows.filter(inScope).map(row => reference(row.customer)));
-  const history = await crm.related("order", "customer", customers, {select: ["_id", "customer", "customer_type", "order_type", "created_time"]});
+  if (!scoped.length) return [];
+  const scopedOrderIds = ids(scoped.map(ci => reference(ci.order)));
+  const customers = ids(scopedOrderIds.map(id => sourceOrders.get(id)).filter(inScope).map(row => reference(row.customer)));
+  const [history, primaryItems, orderLines, reviews, snapshots] = await Promise.all([
+    crm.related("order", "customer", customers, {select: ["_id", "customer", "customer_type", "order_type", "created_time"]}),
+    crm.related("commercial_invoice_item", "commercial_invoice", scoped.map(ci => reference(ci._id))),
+    crm.related("order_details", "order", scopedOrderIds), reviewsForOrders(db, scopedOrderIds), orderRuleSnapshots(db, scopedOrderIds),
+  ]);
   const firstByCustomer = new Map();
   for (const order of history.filter(row => inScope(row) && dateMs(row.created_time)).sort((a, b) =>
     dateMs(a.created_time) - dateMs(b.created_time) || reference(a._id).localeCompare(reference(b._id), "en", {numeric: true}))) {
     const customerId = reference(order.customer);
     if (!firstByCustomer.has(customerId)) firstByCustomer.set(customerId, reference(order._id));
   }
-  const firstIds = orderRows.filter(row => firstByCustomer.get(reference(row.customer)) === reference(row._id)).map(row => reference(row._id));
-  const siblings = await crm.related("commercial_invoice", "order", firstIds);
-  const allCIs = [...byId([...siblings.filter(active), ...scoped]).values()];
-  const [stores, items, orderLines] = await Promise.all([
-    crm.related("customer", "_id", ids(allCIs.flatMap(ci => references(ci.customer))), {lookup: false}),
-    crm.related("commercial_invoice_item", "commercial_invoice", allCIs.map(ci => reference(ci._id))),
-    crm.related("order_details", "order", sourceOrderIds),
+  const firstIds = scopedOrderIds.filter(id => {
+    const order = sourceOrders.get(id);
+    return firstByCustomer.get(reference(order?.customer)) === id;
+  });
+  const scopedIds = new Set(scoped.map(ci => reference(ci._id)));
+  const [siblings, primaryShipments] = await Promise.all([
+    crm.related("commercial_invoice", "order", firstIds),
+    crm.related("order_fulfillment_line", "_id", ids(primaryItems.map(row => reference(row.fulfillment_line))), {lookup: false}),
   ]);
-  const fulfillments = byId(await crm.related("order_fulfillment_line", "_id", ids(items.map(row => reference(row.fulfillment_line))), {lookup: false}));
-  const customerRows = byId(stores), originalLines = byId(orderLines);
-  const itemsByCI = groupByReference(items, "commercial_invoice"), linesByOrder = groupByReference(orderLines, "order");
-  const historical = new Map(priorEntries.filter(row => !row.issues.length && row.data.attribution === "ci_store").map(row => [row.ci_id, row]));
+  const extra = siblings.filter(ci => active(ci) && !scopedIds.has(reference(ci._id)));
+  const [extraStores, extraItems] = await Promise.all([
+    crm.related("customer", "_id", ids(extra.flatMap(ci => references(ci.customer))).filter(id => !customerRows.has(id)), {lookup: false}),
+    crm.related("commercial_invoice_item", "commercial_invoice", extra.map(ci => reference(ci._id))),
+  ]);
+  const fulfillments = byId(primaryShipments);
+  const extraShipments = await crm.related("order_fulfillment_line", "_id",
+    ids(extraItems.map(row => reference(row.fulfillment_line))).filter(id => !fulfillments.has(id)), {lookup: false});
+  for (const row of extraStores) customerRows.set(reference(row._id), row);
+  for (const row of extraShipments) fulfillments.set(reference(row._id), row);
+  const allCIs = [...scoped, ...extra], originalLines = byId(orderLines);
+  const itemsByCI = groupByReference([...primaryItems, ...extraItems], "commercial_invoice"), linesByOrder = groupByReference(orderLines, "order");
   const calculated = [];
   for (const ci of allCIs) {
     const ciId = reference(ci._id), orderId = reference(ci.order), order = sourceOrders.get(orderId);
@@ -159,7 +181,6 @@ export async function calculateAccruals(crm, db, input) {
     row.signing_fee = row.data.signing_amount;
     selected.add(row.order_id);
   }
-  const scopedIds = new Set(scoped.map(ci => reference(ci._id)));
   const result = calculated.filter(row => scopedIds.has(row.ci_id));
   await saveOrderRuleSnapshots(db, result);
   return result;

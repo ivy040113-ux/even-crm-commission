@@ -5,6 +5,13 @@ const columns = ["entry_id","entry_kind","period","occurred_at","source_id","com
   "staff_id","staff_name","order_kind","order_date","currency","base_amount","rate","commission_amount","signing_fee","signing_currency",
   "rule_version","issues","data","updated_at"];
 const table = "invoice_commission_entry";
+const visible = `(
+  SELECT ${columns.map(column => `i.${column}`).join(",")},0 provisional
+  FROM ${table} i JOIN invoice_refresh r ON r.period=i.period WHERE r.refreshed_at IS NOT NULL
+  UNION ALL
+  SELECT ${columns.map(column => column === "period" ? "p.period" : `json_extract(j.value,'$.${column}') AS ${column}`).join(",")},1 provisional
+  FROM invoice_refresh_page p JOIN invoice_refresh r USING(period,run_id), json_each(p.data) j WHERE r.refreshed_at IS NULL
+)`;
 const rowValues = columns.map(column => `json_extract(value,'$.${column}')`).join(",");
 
 export function serializeEntries(rows) {
@@ -34,9 +41,9 @@ export function parseEntry(row) {
 
 async function selectEntries(db, conditions, args, page, size) {
   const where = conditions.join(" AND ");
-  const total = Number((await one(db, `SELECT COUNT(*) count FROM ${table} WHERE ${where}`, ...args))?.count || 0);
+  const total = Number((await one(db, `SELECT COUNT(*) count FROM ${visible} WHERE ${where}`, ...args))?.count || 0);
   const pages = Math.ceil(total / size), current = pages ? Math.min(Math.max(1, Number(page) || 1), pages) : 1;
-  const rows = await all(db, `SELECT * FROM ${table} WHERE ${where}
+  const rows = await all(db, `SELECT * FROM ${visible} WHERE ${where}
     ORDER BY occurred_at DESC,entry_id DESC LIMIT ? OFFSET ?`, ...args, size, (current - 1) * size);
   return {items: rows.map(parseEntry), total, page: current, pages, size};
 }
@@ -81,15 +88,15 @@ export async function overview(db, period) {
         CASE WHEN entry_kind='ci' AND issues='[]' THEN commission_amount ELSE 0 END shipment,
         CASE WHEN entry_kind='refund' AND issues='[]' THEN commission_amount ELSE 0 END refund,
         0 signing, CASE WHEN issues<>'[]' THEN 1 ELSE 0 END review
-      FROM ${table} WHERE period=? AND staff_id<>'unassigned' AND entry_kind<>'signing_reversal'
+      FROM ${visible} WHERE period=? AND staff_id<>'unassigned' AND entry_kind<>'signing_reversal'
       UNION ALL
       SELECT staff_id,staff_name,signing_currency,NULL,NULL,0,0,0,signing_fee,0
-      FROM ${table} WHERE period=? AND staff_id<>'unassigned' AND issues='[]' AND signing_fee<>0)
+      FROM ${visible} WHERE period=? AND staff_id<>'unassigned' AND issues='[]' AND signing_fee<>0)
       SELECT staff_id,MAX(staff_name) staff_name,currency,COUNT(DISTINCT ci) ci_count,COUNT(DISTINCT order_no) order_count,
         SUM(base) base_amount,SUM(shipment) shipment_amount,SUM(refund) refund_amount,SUM(signing) signing_fee,SUM(review) issue_count
       FROM grouped GROUP BY staff_id,currency ORDER BY staff_name,currency`, period, period),
     one(db, `SELECT COUNT(DISTINCT CASE WHEN entry_kind='ci' AND issues='[]' THEN ci_id END) ci_count,
-      COUNT(CASE WHEN issues<>'[]' THEN 1 END) issue_count FROM ${table} WHERE period=?`, period),
+      COUNT(CASE WHEN issues<>'[]' THEN 1 END) issue_count FROM ${visible} WHERE period=?`, period),
   ]);
   const staff = rows.map(row => ({...row, net_amount: round((row.shipment_amount || 0) + (row.refund_amount || 0) + (row.signing_fee || 0))}));
   const totalsByCurrency = new Map();
