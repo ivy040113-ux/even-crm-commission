@@ -307,7 +307,7 @@ async function saveSku(index) {
 }
 async function loadKits() {
   const data = await api("/api/finance/rules/kits");
-  $("#kitRules").innerHTML = `<p class="card-sub">规则版本 ${esc(data.policy)} · 适用渠道 ${esc(data.channel)} · 英文、法文折页分别要求各 1 件</p><div class="kit-grid">
+  $("#kitRules").innerHTML = `<div class="kit-grid">
     ${Object.entries(data.templates).map(([name, skus]) => `<div class="drawer-section"><h3>${esc(name)}</h3><div class="table-wrap"><table><thead><tr><th>SKU</th><th class="num">数量</th></tr></thead><tbody>${Object.entries(skus).map(([sku, qty]) => `<tr><td>${esc(sku)}</td><td class="num">${fmt(qty, 0)}</td></tr>`).join("")}</tbody></table></div></div>`).join("")}</div>`;
 }
 async function loadAliases() {
