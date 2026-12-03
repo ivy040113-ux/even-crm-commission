@@ -38,7 +38,8 @@ export async function completeInvoiceMonth(db, period, runId, lease, refunds) {
     statement(db, `INSERT INTO ${table}(${columns.join(",")}) SELECT ${rowValues} FROM json_each(?) WHERE ${held}`,
       serializeEntries(refunds), ...guard),
     statement(db, `DELETE FROM invoice_refresh_page WHERE period=? AND ${held}`, period, ...guard),
-    statement(db, `UPDATE invoice_refresh SET refreshed_at=?,completed_revision=run_revision,run_id=NULL,offset=0,lease_until=0
+    statement(db, `UPDATE invoice_refresh SET refreshed_at=?,completed_revision=run_revision,
+      completed_policy_version=run_policy_version,run_id=NULL,offset=0,lease_until=0
       WHERE period=? AND run_id=? AND lease_until=?`, Date.now(), ...guard),
   ]);
 }

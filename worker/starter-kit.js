@@ -1,9 +1,5 @@
 export const KIT_POLICY = "starter-kit-scope-v3";
 
-const channels = {
-  option_5d714f6578e: "OP", OP: "OP", "2B": "OP",
-  option_d714f6578e5: "CE", CE: "CE",
-};
 const brochure = {skus: ["30510131", "30510134"], quantity: 1};
 const brochureLabel = brochure.skus.join(" / ");
 const common = {
@@ -17,7 +13,7 @@ const templates = {
 };
 
 export function starterKitTemplates() {
-  return structuredClone({policy: KIT_POLICY, channel: "OP", brochure, templates});
+  return structuredClone({policy: KIT_POLICY, brochure, templates});
 }
 
 function skuQuantities(lines) {
@@ -26,10 +22,7 @@ function skuQuantities(lines) {
   return sku => quantities.get(sku) || 0;
 }
 
-export function checkStarterKit(sourceChannel, lines) {
-  const channel = channels[sourceChannel];
-  if (channel === "CE") return null;
-  if (channel !== "OP") return {code: "kit_scope_review", reason: "missing_channel"};
+export function checkStarterKit(lines) {
   const actual = skuQuantities(lines);
   const reserved = actual("99990006"), gift = actual("99990003");
   const brochureQty = brochure.skus.reduce((sum, sku) => sum + actual(sku), 0);

@@ -1,6 +1,11 @@
 // Shared commission policy for CI accruals and their refund adjustments.
 // Amounts remain in the original CI currency; no payment or FX conversion is applied.
 const round = (value, digits = 6) => Math.round((value + 1e-9) * 10 ** digits) / 10 ** digits;
+const invalidOrderTypes = new Set(["test_order", "after_sales_order", "cancelled", "canceled", "voided"]);
+
+export function isValidCommissionOrder(order) {
+  return !!order && !invalidOrderTypes.has(order.order_type);
+}
 
 export function orderKindFor(orderId, firstId) {
   return orderId === firstId ? "first" : "reorder";

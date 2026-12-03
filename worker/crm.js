@@ -4,7 +4,7 @@ const memo = new Map();
 let auth;
 
 export const fields = {
-  order: ["_id","_updatedAt","name","customer","customer_type","order_type","created_time"],
+  order: ["_id","_updatedAt","name","customer","order_type","created_time"],
   order_details: ["_id","order","lineitem_sku","lineitem_title","lineitem_quantity"],
   sales_staff: ["_id","sales_agent","status"],
   customer: ["_id","client_name","sales_consultant"],

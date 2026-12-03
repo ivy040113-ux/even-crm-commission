@@ -57,6 +57,13 @@
       "when": 1795737600007,
       "tag": "0007_accounts",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1795737600008,
+      "tag": "0008_sales_staff_scope",
+      "breakpoints": true
     }
   ]
 }

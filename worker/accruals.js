@@ -1,16 +1,13 @@
 import { chinaDate, condition, dateMs, monthCheck, monthFilter, number, reference, references } from "./crm.js";
-import { calculateCommissionTerms, isCommissionableLine, orderKindFor, ruleAtOrderDate } from "./commission-engine.js";
+import { calculateCommissionTerms, isCommissionableLine, isValidCommissionOrder, orderKindFor, ruleAtOrderDate } from "./commission-engine.js";
 import { checkStarterKit, KIT_POLICY, starterKitReviewApproved } from "./starter-kit.js";
 import { classify, orderRuleSnapshots, reviewsForOrders, round, rules, saveOrderRuleSnapshots } from "./rules.js";
 import { ciEntriesForOrders } from "./ledger.js";
 
 const cancelled = new Set(["option_22aeac6ec92", "cancelled", "canceled"]);
-const invalidOrders = new Set(["test_order", "after_sales_order", "cancelled", "canceled", "voided"]);
 const byId = rows => new Map(rows.map(row => [reference(row._id), row]));
 const ids = values => [...new Set(values.filter(Boolean))];
 const skuOf = row => String(row?.lineitem_sku || "").trim();
-const isOP = order => ["option_5d714f6578e", "OP", "2B"].includes(order?.customer_type);
-const inScope = order => isOP(order) && !invalidOrders.has(order.order_type);
 const active = ci => ci.type === "order" && !cancelled.has(ci.status);
 const ordering = [{field: "_createdAt", direction: "asc"}, {field: "_id", direction: "asc"}];
 
@@ -79,7 +76,7 @@ export async function calculateAccruals(crm, db, input) {
   const historical = new Map(priorEntries.filter(row => !row.issues.length && row.data.attribution === "ci_store").map(row => [row.ci_id, row]));
   const scoped = cis.filter(ci => {
     const order = sourceOrders.get(reference(ci.order));
-    if (order?.customer_type && !inScope(order)) return false;
+    if (order && !isValidCommissionOrder(order)) return false;
     const storeIds = ids(references(ci.customer));
     const store = storeIds.length === 1 ? customerRows.get(storeIds[0]) : null;
     const sellers = ids(references(store?.sales_consultant));
@@ -88,14 +85,14 @@ export async function calculateAccruals(crm, db, input) {
   });
   if (!scoped.length) return [];
   const scopedOrderIds = ids(scoped.map(ci => reference(ci.order)));
-  const customers = ids(scopedOrderIds.map(id => sourceOrders.get(id)).filter(inScope).map(row => reference(row.customer)));
+  const customers = ids(scopedOrderIds.map(id => sourceOrders.get(id)).filter(isValidCommissionOrder).map(row => reference(row.customer)));
   const [history, primaryItems, orderLines, reviews, snapshots] = await Promise.all([
-    crm.related("order", "customer", customers, {select: ["_id", "customer", "customer_type", "order_type", "created_time"]}),
+    crm.related("order", "customer", customers, {select: ["_id", "customer", "order_type", "created_time"]}),
     crm.related("commercial_invoice_item", "commercial_invoice", scoped.map(ci => reference(ci._id))),
     crm.related("order_details", "order", scopedOrderIds), reviewsForOrders(db, scopedOrderIds), orderRuleSnapshots(db, scopedOrderIds),
   ]);
   const firstByCustomer = new Map();
-  for (const order of history.filter(row => inScope(row) && dateMs(row.created_time)).sort((a, b) =>
+  for (const order of history.filter(row => isValidCommissionOrder(row) && dateMs(row.created_time)).sort((a, b) =>
     dateMs(a.created_time) - dateMs(b.created_time) || reference(a._id).localeCompare(reference(b._id), "en", {numeric: true}))) {
     const customerId = reference(order.customer);
     if (!firstByCustomer.has(customerId)) firstByCustomer.set(customerId, reference(order._id));
@@ -136,7 +133,7 @@ export async function calculateAccruals(crm, db, input) {
     const currency = String(ci.currency || "").trim().toUpperCase();
     const shipment = shipmentLines(ci, itemsByCI.get(ciId) || [], originalLines, fulfillments, rule, orderKind);
     const issues = [...shipment.issues];
-    if (!order || !orderDate || !order.customer_type) issues.push("缺有效原订单或订单资料");
+    if (!order || !orderDate) issues.push("缺有效原订单或订单资料");
     else if (!firstId) issues.push("首包归属待核对");
     if (!store) issues.push("CI 门店缺失或无法唯一关联");
     if (staffId === "unassigned") issues.push("CI 门店的销售归属缺失或不唯一");
@@ -144,7 +141,7 @@ export async function calculateAccruals(crm, db, input) {
     let kitCheck = null;
     if (orderKind === "first") {
       const whole = (linesByOrder.get(orderId) || []).map(line => ({sku: skuOf(line), qty: number(line.lineitem_quantity)}));
-      kitCheck = checkStarterKit(order.customer_type, whole);
+      kitCheck = checkStarterKit(whole);
       const review = kitCheck?.code ? reviews.get(`${orderId}:${kitCheck.code}`) : null;
       if (kitCheck?.code && !starterKitReviewApproved(kitCheck, review, whole)) issues.push("首包配置待复核");
     }

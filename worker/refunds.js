@@ -1,5 +1,6 @@
 import { chinaDate, dateMs, monthCheck, monthFilter, number, reference, references } from "./crm.js";
 import { calculateAccruals } from "./accruals.js";
+import { isValidCommissionOrder } from "./commission-engine.js";
 import { ciEntriesForOrders } from "./ledger.js";
 import { round, rules } from "./rules.js";
 import { KIT_POLICY } from "./starter-kit.js";
@@ -63,7 +64,6 @@ export async function calculateRefunds(crm, db, period, offset) {
     crm.related("after_sales_order", "order", requestedOrders),
     crm.related("refund_details", "order_no", requestedOrders), rules(crm, db),
   ]);
-  const scope = new Set(["option_5d714f6578e", "OP", "2B"]);
   const orderMap = byId(orders);
   const refundsConfirmed = new Set(afterSales.filter(row => row.refund_status === "refunded").map(row => reference(row.order)));
   const details = [...byId([...allDetails, ...selectedDetails]).values()];
@@ -72,7 +72,10 @@ export async function calculateRefunds(crm, db, period, offset) {
   ]);
   const historical = new Map(prior.filter(row => !row.issues.length && row.data.attribution === "ci_store")
     .map(row => [row.ci_id, row]));
-  const entries = (await calculateAccruals(crm, db, originalCIs)).map(row => historical.get(row.ci_id) || row);
+  const entries = (await calculateAccruals(crm, db, originalCIs)).map(row => {
+    const saved = historical.get(row.ci_id);
+    return saved?.order_kind === row.order_kind ? saved : row;
+  });
   const allNotes = byId([...await crm.related("credit_note", "_id", ids(details.map(detail => reference(detail.lookup_1e244ada11f))), {lookup: false}), ...current]);
   const linesByOrder = new Map(), allocations = new Map(), reversed = new Set(), rows = [];
   for (const entry of entries.filter(row => !row.issues.length && row.commission_amount !== null)) {
@@ -89,7 +92,7 @@ export async function calculateRefunds(crm, db, period, offset) {
     const sku = skuKey(detail.sku);
     if (excludedSKUs.has(sku)) continue;
     const orderId = reference(detail.order_no), order = orderMap.get(orderId), noteOrders = references(note.order_no);
-    if (order?.customer_type && !scope.has(order.customer_type)) continue;
+    if (order && !isValidCommissionOrder(order)) continue;
     const month = chinaDate(occurredAt).slice(0, 7), currentMonth = month === period;
     const lines = (linesByOrder.get(orderId) || []).filter(({entry}) => entry.occurred_at <= occurredAt && entry.data.shipped_at <= occurredAt);
     const row = refundRow(detail, note, order, month);
@@ -148,7 +151,7 @@ export async function calculateRefunds(crm, db, period, offset) {
     const linkedOrders = references(note.order_no);
     if (linkedOrders.length === 1 ? !selected.has(linkedOrders[0]) : offset !== 0) continue;
     const order = linkedOrders.length === 1 ? orderMap.get(linkedOrders[0]) : null;
-    if (order?.customer_type && !scope.has(order.customer_type)) continue;
+    if (order && !isValidCommissionOrder(order)) continue;
     rows.push(refundRow(null, note, order, period, "Credit Note 缺少退款商品明细"));
   }
   return {rows, next};
