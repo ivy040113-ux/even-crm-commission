@@ -255,6 +255,10 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     for (const label of ["总览", "发票佣金计提", "异常中心", "销售与 SKU 规则"]) assert.match(html, new RegExp(label));
     assert.match(html, /id="btnRefresh"[^>]*>.*刷新数据<\/button>/);
     assert.doesNotMatch(html, /data-tab="settlements"|data-tab="orders"|汇率管理/);
+    const invalidCurrency = await call("/api/finance/rules/staff", {staff_id: "s1", starter_rate: .10, reorder_rate: .10, signing_fee: 500,
+      signing_fee_currency: "SGD"});
+    assert.equal(invalidCurrency.response.status, 400);
+    assert.match(invalidCurrency.data.error, /EUR 或 USD/);
     await get("/api/finance/rules/staff", {staff_id: "s1", starter_rate: .10, reorder_rate: .10, signing_fee: 500,
       signing_fee_currency: "EUR", effective_from: "2020-01-01", note: "测试费率"});
 
@@ -284,8 +288,17 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     const restarted = await get("/api/finance/refresh", {period: "2026-11"});
     assert.equal(restarted.scanned, 100, "旧口径的未完成批次从月初重算");
     await refresh("2026-11");
+    env.DB.prepare(`UPDATE invoice_commission_entry SET currency='SGD' WHERE ci_id='ci-ce'`).bind().run();
     env.DB.prepare("UPDATE invoice_refresh SET completed_policy_version=0 WHERE period='2026-11'").bind().run();
-    assert.equal((await get("/api/finance/status?period=2026-11")).stale, true, "已完成的旧口径月份也要重算");
+    const oldMonth = await get("/api/finance/overview?period=2026-11");
+    assert.equal(oldMonth.refreshed.stale, true, "已完成的旧口径月份也要重算");
+    assert.equal(oldMonth.refreshed.ready, false);
+    assert.deepEqual(oldMonth.totals, [], "旧 SGD 原币台账不可出现在结算汇总");
+    assert.equal((await get("/api/finance/accruals?period=2026-11")).total, 0);
+    assert.deepEqual((await get("/api/finance/trend?period=2026-11")).months.at(-1).totals, []);
+    const step = await get("/api/finance/refresh", {period: "2026-11"});
+    assert.equal(step.preview, true);
+    assert.ok((await get("/api/finance/overview?period=2026-11")).totals.every(row => row.currency === "EUR"));
     await refresh("2026-11");
     env.DB.prepare(`UPDATE invoice_commission_entry SET data=json_remove(data,'$.kit_policy'),
       issues='["首包配置待复核"]', signing_fee=NULL WHERE period='2026-11' AND order_kind='first'`).bind().run();

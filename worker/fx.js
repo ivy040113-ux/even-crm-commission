@@ -1,5 +1,6 @@
 import { AppError, chinaDate, currentMonth, monthCheck, relativeMonth } from "./crm.js";
 import { one, round, run } from "./rules.js";
+import { isSettlementCurrency } from "./settlement-currency.js";
 
 const BANK_URL = "https://www.boc.cn/sourcedb/whpj/";
 const bankCurrencies = new Map(Object.entries({
@@ -99,21 +100,29 @@ export function sourceEntry(entry) {
   const fx = entry.data.fx;
   if (!fx) return entry;
   return {...entry, currency: fx.original_currency, base_amount: fx.original_base_amount,
-    commission_amount: fx.original_commission_amount, issues: entry.issues.filter(issue => issue !== fx.issue)};
+    commission_amount: fx.original_commission_amount, signing_fee: fx.original_signing_fee ?? entry.signing_fee,
+    signing_currency: fx.original_signing_currency ?? entry.signing_currency, issues: entry.issues.filter(issue => issue !== fx.issue)};
 }
 
 export function settleEntries(entries, month, closed) {
   const normalized = currency => String(currency || "").trim().toUpperCase();
   const quote = currency => currency === "CNY" ? 100 : month.quotes[currency]?.rate;
   return entries.map(entry => {
-    const source = normalized(entry.currency), target = normalized(entry.signing_currency);
+    const source = normalized(entry.currency), configured = normalized(entry.signing_currency);
+    const target = isSettlementCurrency(configured) ? configured : null;
     const fx = {original_currency: source, original_base_amount: entry.base_amount, original_commission_amount: entry.commission_amount};
-    const row = {...entry, currency: target || null, data: {...entry.data, fx}};
+    const row = {...entry, currency: target, signing_currency: target, data: {...entry.data, fx}};
     if (entry.issues.length || entry.base_amount == null) return row;
-    const rate = source === target && target ? 1 : closed && source && target ? quote(source) / quote(target) : NaN;
+    if (!target) {
+      fx.issue = "销售结算币种须为 EUR 或 USD";
+      fx.original_signing_fee = entry.signing_fee;
+      fx.original_signing_currency = entry.signing_currency;
+      return {...row, base_amount: null, commission_amount: null, signing_fee: null, issues: [fx.issue]};
+    }
+    const rate = source === target ? 1 : closed && source ? quote(source) / quote(target) : NaN;
     if (entry.entry_kind === "signing_reversal") return row;
     if (!(Number.isFinite(rate) && rate > 0)) {
-      fx.issue = !target ? "销售结算币种待核对" : !closed ? "待月末汇率" : `缺少月末中行折算价（${source} → ${target}）`;
+      fx.issue = !closed ? "待月末汇率" : `缺少月末中行折算价（${source} → ${target}）`;
       fx.quote_date = month.quote_date;
       return {...row, base_amount: null, commission_amount: null, issues: [...entry.issues, fx.issue]};
     }

@@ -1,6 +1,7 @@
 import seeds from "./rule-seeds.json";
 import { AppError, chunks, dateMs, reference } from "./crm.js";
 import { KIT_POLICY } from "./starter-kit.js";
+import { isSettlementCurrency } from "./settlement-currency.js";
 
 export const readJson = value => typeof value === "string" ? JSON.parse(value) : value;
 export const round = (value, digits = 6) => Math.round((value + 1e-9) * 10 ** digits) / 10 ** digits;
@@ -132,8 +133,9 @@ export async function saveStaffRule(crm, db, actor, data) {
   const staffId = String(data.staff_id || "");
   const starterRate = Number(data.starter_rate), reorderRate = Number(data.reorder_rate), signingFee = Number(data.signing_fee);
   const signingCurrency = String(data.signing_fee_currency || "").toUpperCase();
+  if (!isSettlementCurrency(signingCurrency)) throw new AppError("结算币种仅支持 EUR 或 USD");
   if (!staffId || staffId.startsWith("manual:") || ![starterRate, reorderRate].every(value => Number.isFinite(value) && value >= 0 && value <= 1)
-    || !Number.isFinite(signingFee) || signingFee < 0 || !/^[A-Z]{3}$/.test(signingCurrency)) {
+    || !Number.isFinite(signingFee) || signingFee < 0) {
     throw new AppError("请核对人员、费率和币种");
   }
   const current = await rules(crm, db);

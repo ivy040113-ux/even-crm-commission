@@ -78,7 +78,8 @@ function setStatus(selector, refreshed) {
   const element = $(selector);
   element.textContent = refreshed?.refreshed_at ? `更新于 ${dateTime(refreshed.refreshed_at)}`
     : refreshed?.preview ? "阶段结果，整月数据仍在更新" : "";
-  if (refreshed?.settlement_stale) element.textContent = "结算币种重算中 · 下方为上次保存结果";
+  if (refreshed?.settlement_stale) element.textContent = refreshed.ready ? "结算币种重算中 · 下方为上次保存结果"
+    : refreshed.preview ? "正在重算 · 当前为已读取的结算数据" : "正在按 EUR / USD 重算";
   element.hidden = !element.textContent;
 }
 
@@ -338,7 +339,7 @@ async function loadStaffRules() {
   const data = await api("/api/finance/rules/staff");
   state.staffRules = data.items; state.staffDirectory = data.directory;
   const rows = [...data.items].sort((a, b) => a.staff_name.localeCompare(b.staff_name)).map(rule => `<tr><td class="strong">${esc(rule.staff_name)}<div class="tiny">${esc(rule.staff_id)}</div></td>
-    <td class="num">${fmt(rule.starter_rate * 100)}%</td><td class="num">${fmt(rule.reorder_rate * 100)}%</td><td>${esc(rule.signing_fee_currency)}</td><td class="num">${fmt(rule.signing_fee)}</td>
+    <td class="num">${fmt(rule.starter_rate * 100)}%</td><td class="num">${fmt(rule.reorder_rate * 100)}%</td><td>${["EUR", "USD"].includes(rule.signing_fee_currency) ? esc(rule.signing_fee_currency) : "待核对"}</td><td class="num">${fmt(rule.signing_fee)}</td>
     <td><span class="tag ${rule.configured ? "ok" : ""}">${rule.configured ? "已配置" : "预置规则"}</span></td>
     <td><div class="row-actions"><button class="btn btn-mini" data-action="edit-staff-rule" data-id="${esc(rule.staff_id)}">编辑</button><button class="btn btn-mini" data-action="staff-rule-history" data-id="${esc(rule.staff_id)}">变更记录</button></div></td></tr>`).join("");
   $("#staffRulesTable").innerHTML = `<thead><tr><th>销售</th><th class="num">首包比例</th><th class="num">Reorder 比例</th><th>结算币种</th><th class="num">签约费</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows || emptyRow(7)}</tbody>`;
@@ -347,13 +348,14 @@ function openStaffRule(rule) {
   const current = rule || {}, configured = new Set(state.staffRules.map(item => item.staff_id));
   const options = state.staffDirectory.filter(person => !configured.has(person.staff_id) || person.staff_id === current.staff_id)
     .map(person => `<option value="${esc(person.staff_id)}" ${person.staff_id === current.staff_id ? "selected" : ""}>${esc(person.name)}</option>`).join("");
-  const currencies = selected => [...new Set(["EUR", "USD", "CNY", "SGD", "GBP", "CAD", "AUD", "CHF", "JPY", "HKD", selected])].map(value => `<option ${value === selected ? "selected" : ""}>${esc(value)}</option>`).join("");
+  const currencies = selected => `<option value="" ${["EUR", "USD"].includes(selected) ? "" : "selected"} disabled>请选择</option>` +
+    ["EUR", "USD"].map(value => `<option ${value === selected ? "selected" : ""}>${value}</option>`).join("");
   openDrawer(rule ? `${current.staff_name} · 编辑费率` : "新增人员费率", `<form id="staffRuleForm" class="form-grid">
     ${rule ? `<input name="staff_id" type="hidden" value="${esc(current.staff_id)}" />` : `<label class="span-2">CRM 销售<select name="staff_id" class="input" required><option value="">请选择</option>${options}</select></label>`}
     <label>首包佣金比例（%）<input name="starter_rate" class="input" type="number" min="0" max="100" step="0.01" value="${rule ? current.starter_rate * 100 : ""}" required /></label>
     <label>Reorder 比例（%）<input name="reorder_rate" class="input" type="number" min="0" max="100" step="0.01" value="${rule ? current.reorder_rate * 100 : ""}" required /></label>
     <label>新店签约费<input name="signing_fee" class="input" type="number" min="0" step="0.01" value="${rule ? current.signing_fee : 0}" required /></label>
-    <label>佣金与签约费结算币种<select name="signing_fee_currency" class="input">${currencies(current.signing_fee_currency || "EUR")}</select></label>
+    <label>佣金与签约费结算币种<select name="signing_fee_currency" class="input" required>${currencies(current.signing_fee_currency)}</select></label>
     <label class="span-2">备注<textarea name="note" class="input">${esc(current.note || "")}</textarea></label>
     <div class="form-actions span-2"><button class="btn btn-primary" type="submit">保存</button><button class="btn" type="button" data-action="close-drawer">取消</button></div></form>`);
 }

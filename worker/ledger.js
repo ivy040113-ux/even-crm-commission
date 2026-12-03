@@ -1,10 +1,13 @@
 import { AppError, monthCheck, relativeMonth } from "./crm.js";
 import { all, one, readJson, round, statement } from "./rules.js";
+import { firstSettlementPolicy, settlementSQL } from "./settlement-currency.js";
 
 const columns = ["entry_id","entry_kind","period","occurred_at","source_id","commission_id","order_id","order_name","ci_id","ci_no",
   "staff_id","staff_name","order_kind","order_date","currency","base_amount","rate","commission_amount","signing_fee","signing_currency",
   "rule_version","issues","data","updated_at"];
 const table = "invoice_commission_entry";
+const settledMonth = `r.refreshed_at IS NOT NULL AND r.completed_policy_version>=${firstSettlementPolicy}`;
+const supportedCurrencies = `COALESCE(currency IN (${settlementSQL}),1) AND COALESCE(signing_currency IN (${settlementSQL}),1)`;
 // Affected months include refunds linked to a first order shipped in another month.
 export const oldStarterKitData = `EXISTS (
   SELECT 1 FROM ${table} AS entry WHERE entry.period=invoice_refresh.period
@@ -13,13 +16,14 @@ export const oldStarterKitData = `EXISTS (
     )))
     AND json_extract(entry.data,'$.kit_policy') IS NOT ?
 )`;
-const visible = `(
+const visible = `(SELECT * FROM (
   SELECT ${columns.map(column => `i.${column}`).join(",")},0 provisional
-  FROM ${table} i JOIN invoice_refresh r ON r.period=i.period WHERE r.refreshed_at IS NOT NULL
+  FROM ${table} i JOIN invoice_refresh r ON r.period=i.period WHERE ${settledMonth}
   UNION ALL
   SELECT ${columns.map(column => column === "period" ? "p.period" : `json_extract(j.value,'$.${column}') AS ${column}`).join(",")},1 provisional
-  FROM invoice_refresh_page p JOIN invoice_refresh r USING(period,run_id), json_each(p.data) j WHERE r.refreshed_at IS NULL
-)`;
+  FROM invoice_refresh_page p JOIN invoice_refresh r USING(period,run_id), json_each(p.data) j
+  WHERE NOT (${settledMonth}) AND r.run_policy_version>=${firstSettlementPolicy}
+) WHERE ${supportedCurrencies})`;
 const rowValues = columns.map(column => `json_extract(value,'$.${column}')`).join(",");
 
 export function serializeEntries(rows) {
@@ -111,6 +115,7 @@ export async function overview(db, period) {
   const staff = rows.map(row => ({...row, net_amount: round((row.shipment_amount || 0) + (row.refund_amount || 0) + (row.signing_fee || 0))}));
   const totalsByCurrency = new Map();
   for (const row of staff) {
+    if (!row.currency) continue;
     const entry = totalsByCurrency.get(row.currency) || {currency: row.currency, shipment_amount: 0, refund_amount: 0, signing_fee: 0, net_amount: 0};
     for (const field of ["shipment_amount", "refund_amount", "signing_fee", "net_amount"]) entry[field] = round(entry[field] + (row[field] || 0));
     totalsByCurrency.set(row.currency, entry);
@@ -122,9 +127,10 @@ export async function monthlyTrend(db, period) {
   monthCheck(period);
   const start = relativeMonth(period, -11);
   const [ready, rows] = await Promise.all([
-    all(db, "SELECT period FROM invoice_refresh WHERE period BETWEEN ? AND ? AND refreshed_at IS NOT NULL", start, period),
-    all(db, `SELECT period,currency,SUM(commission_amount) total FROM ${table}
-      WHERE period BETWEEN ? AND ? AND issues='[]' AND entry_kind='ci' AND currency IS NOT NULL GROUP BY period,currency`, start, period),
+    all(db, `SELECT period FROM invoice_refresh r WHERE period BETWEEN ? AND ? AND ${settledMonth}`, start, period),
+    all(db, `SELECT i.period,i.currency,SUM(i.commission_amount) total FROM ${table} i JOIN invoice_refresh r ON i.period=r.period
+      WHERE i.period BETWEEN ? AND ? AND ${settledMonth} AND ${supportedCurrencies} AND i.issues='[]' AND i.entry_kind='ci'
+      AND i.currency IS NOT NULL GROUP BY i.period,i.currency`, start, period),
   ]);
   const complete = new Set(ready.map(row => row.period));
   return Array.from({length: 12}, (_, index) => {
@@ -134,7 +140,7 @@ export async function monthlyTrend(db, period) {
 }
 
 export async function commissionDetail(db, commissionId) {
-  const rows = (await all(db, `SELECT * FROM ${table} WHERE commission_id=? ORDER BY period,occurred_at,entry_id`, commissionId)).map(parseEntry);
+  const rows = (await all(db, `SELECT * FROM ${visible} WHERE commission_id=? AND provisional=0 ORDER BY period,occurred_at,entry_id`, commissionId)).map(parseEntry);
   if (!rows.length) throw new AppError("未找到计提台账", 404);
   const first = rows.find(row => row.entry_kind === "ci") || rows[0];
   return {
@@ -145,7 +151,7 @@ export async function commissionDetail(db, commissionId) {
 
 export async function entriesForPeriod(db, period) {
   monthCheck(period);
-  return (await all(db, `SELECT * FROM ${table} WHERE period=? ORDER BY occurred_at,entry_id`, period)).map(parseEntry);
+  return (await all(db, `SELECT * FROM ${visible} WHERE period=? AND provisional=0 ORDER BY occurred_at,entry_id`, period)).map(parseEntry);
 }
 
 export async function ciEntriesForOrders(db, orderIds) {

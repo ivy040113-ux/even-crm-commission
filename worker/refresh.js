@@ -5,27 +5,29 @@ import { captureMonthEndQuotes, fxRevisionSQL, monthQuotes, settleEntries } from
 import { completeInvoiceMonth, oldStarterKitData, serializeEntries } from "./ledger.js";
 import { all, one, run, statement } from "./rules.js";
 import { KIT_POLICY } from "./starter-kit.js";
+import { firstSettlementPolicy } from "./settlement-currency.js";
 
 const pageSize = 100;
 const leaseMs = 120_000;
 const scheduledAge = 55 * 60_000;
 const lateShipmentAge = 24 * 60 * 60_000;
-const policyVersion = 2;
+const policyVersion = firstSettlementPolicy;
 export const defaultPeriod = () => relativeMonth(currentMonth(), -1);
 
 export async function refreshInfo(db, period) {
   monthCheck(period);
-  const row = await one(db, `SELECT refreshed_at,run_id,offset,completed_revision,completed_policy_version,lease_until,completed_fx_revision,
+  const row = await one(db, `SELECT refreshed_at,run_id,offset,completed_revision,completed_policy_version,run_policy_version,lease_until,completed_fx_revision,
     ${fxRevisionSQL} fx_revision,
     (SELECT COALESCE(MAX(id),0) FROM audit) revision,
     ${oldStarterKitData} AS kit_stale FROM invoice_refresh WHERE period=?`, currentMonth(), KIT_POLICY, period);
-  const ready = !!row?.refreshed_at;
-  const settlement_stale = ready && (row.completed_policy_version !== policyVersion || row.completed_fx_revision !== row.fx_revision);
+  const hasSavedRows = !!row?.refreshed_at;
+  const ready = hasSavedRows && row.completed_policy_version >= firstSettlementPolicy;
+  const settlement_stale = hasSavedRows && (row.completed_policy_version !== policyVersion || row.completed_fx_revision !== row.fx_revision);
   const stale = !ready || !!row.run_id || !!row.kit_stale || row.completed_revision !== row.revision
     || settlement_stale;
   const phase = row?.run_id ? (row.offset < 0 ? "refunds" : "invoices") : null;
-  const preview = !ready && (phase === "refunds" || (row?.offset || 0) > 0);
-  return {period, ready, stale, settlement_stale, phase, preview, busy: Number(row?.lease_until || 0) > Date.now(), refreshed_at: row?.refreshed_at || null, scanned: Math.max(0, row?.offset || 0)};
+  const preview = !ready && row?.run_policy_version >= firstSettlementPolicy && (phase === "refunds" || (row?.offset || 0) > 0);
+  return {period, ready, stale, settlement_stale, phase, preview, busy: Number(row?.lease_until || 0) > Date.now(), refreshed_at: ready ? row.refreshed_at : null, scanned: Math.max(0, row?.offset || 0)};
 }
 
 export async function refreshPeriod(crm, db, period, force = false) {
