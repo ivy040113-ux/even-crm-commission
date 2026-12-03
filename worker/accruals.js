@@ -1,4 +1,4 @@
-import { chinaDate, condition, dateMs, monthCheck, monthFilter, number, reference, references } from "./crm.js";
+import { chinaDate, dateMs, monthFilter, number, reference, references } from "./crm.js";
 import { calculateCommissionTerms, isCommissionableLine, isValidCommissionOrder, orderKindFor, ruleAtOrderDate } from "./commission-engine.js";
 import { sourceEntry } from "./fx.js";
 import { checkStarterKit, KIT_POLICY, starterKitReviewApproved } from "./starter-kit.js";
@@ -9,7 +9,7 @@ const cancelled = new Set(["option_22aeac6ec92", "cancelled", "canceled"]);
 const byId = rows => new Map(rows.map(row => [reference(row._id), row]));
 const ids = values => [...new Set(values.filter(Boolean))];
 const skuOf = row => String(row?.lineitem_sku || "").trim();
-const active = ci => ci.type === "order" && !cancelled.has(ci.status);
+const active = ci => !cancelled.has(ci.status);
 const ordering = [{field: "_createdAt", direction: "asc"}, {field: "_id", direction: "asc"}];
 
 function groupByReference(rows, field) {
@@ -23,8 +23,7 @@ function groupByReference(rows, field) {
 }
 
 export async function invoicePage(crm, period, offset, size) {
-  monthCheck(period);
-  const conditions = [condition("commercial_invoice", "type", "order"), ...monthFilter("_createdAt", period, "commercial_invoice")];
+  const conditions = monthFilter("_createdAt", period, "commercial_invoice");
   return crm.query("commercial_invoice", {conditions, orderBy: ordering, offset, size, cacheMs: 0});
 }
 

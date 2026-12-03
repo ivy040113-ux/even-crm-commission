@@ -173,6 +173,7 @@ export default {
       if (path === "/api/finance/export" && method === "GET") {
         const period = periodOf(url);
         const status = await refreshInfo(env.DB, period);
+        if (status.invoice_scope_stale) throw new AppError("本月正在补拉发票，请稍后导出", 409);
         if (!status.ready || status.settlement_stale) throw new AppError("本月结算币种正在重算，请稍后导出", 409);
         const [entries, summary] = await Promise.all([entriesForPeriod(env.DB, period), overview(env.DB, period)]);
         const workbook = accrualWorkbook(period, entries, summary);

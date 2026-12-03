@@ -80,6 +80,8 @@ function setStatus(selector, refreshed) {
     : refreshed?.preview ? "阶段结果，整月数据仍在更新" : "";
   if (refreshed?.settlement_stale) element.textContent = refreshed.ready ? "结算币种重算中 · 下方为上次保存结果"
     : refreshed.preview ? "正在重算 · 当前为已读取的结算数据" : "正在按 EUR / USD 重算";
+  if (refreshed?.invoice_scope_stale) element.textContent = refreshed.ready ? "正在补拉所有发票类型 · 下方为上次保存结果"
+    : refreshed.preview ? "正在补拉所有发票类型 · 当前为阶段结果" : "正在补拉所有发票类型";
   element.hidden = !element.textContent;
 }
 
@@ -238,7 +240,7 @@ async function loadAccruals() {
   state.accrualPage = data.page; state.accrualPages = data.pages;
   const items = registerRows(data.items);
   $("#accrualCount").textContent = `${data.refreshed.ready ? "共" : "已读取"} ${data.total} 条`;
-  $('[data-action="export-period"]').disabled = !data.refreshed.ready || data.refreshed.settlement_stale;
+  $('[data-action="export-period"]').disabled = !data.refreshed.ready || data.refreshed.settlement_stale || data.refreshed.invoice_scope_stale;
   $("#accrualPage").textContent = `第 ${data.pages ? data.page : 0} / ${data.pages} 页`;
   $('[data-action="accruals-prev"]').disabled = data.page <= 1;
   $('[data-action="accruals-next"]').disabled = data.page >= data.pages;

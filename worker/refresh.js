@@ -11,7 +11,7 @@ const pageSize = 100;
 const leaseMs = 120_000;
 const scheduledAge = 55 * 60_000;
 const lateShipmentAge = 24 * 60 * 60_000;
-const policyVersion = firstSettlementPolicy;
+const policyVersion = 3;
 export const defaultPeriod = () => relativeMonth(currentMonth(), -1);
 
 export async function refreshInfo(db, period) {
@@ -22,12 +22,14 @@ export async function refreshInfo(db, period) {
     ${oldStarterKitData} AS kit_stale FROM invoice_refresh WHERE period=?`, currentMonth(), KIT_POLICY, period);
   const hasSavedRows = !!row?.refreshed_at;
   const ready = hasSavedRows && row.completed_policy_version >= firstSettlementPolicy;
-  const settlement_stale = hasSavedRows && (row.completed_policy_version !== policyVersion || row.completed_fx_revision !== row.fx_revision);
+  const settlement_stale = hasSavedRows && (!ready || row.completed_fx_revision !== row.fx_revision);
+  const invoice_scope_stale = hasSavedRows && row.completed_policy_version < policyVersion;
   const stale = !ready || !!row.run_id || !!row.kit_stale || row.completed_revision !== row.revision
-    || settlement_stale;
+    || settlement_stale || invoice_scope_stale;
   const phase = row?.run_id ? (row.offset < 0 ? "refunds" : "invoices") : null;
   const preview = !ready && row?.run_policy_version >= firstSettlementPolicy && (phase === "refunds" || (row?.offset || 0) > 0);
-  return {period, ready, stale, settlement_stale, phase, preview, busy: Number(row?.lease_until || 0) > Date.now(), refreshed_at: ready ? row.refreshed_at : null, scanned: Math.max(0, row?.offset || 0)};
+  return {period, ready, stale, settlement_stale, invoice_scope_stale, phase, preview,
+    busy: Number(row?.lease_until || 0) > Date.now(), refreshed_at: ready ? row.refreshed_at : null, scanned: Math.max(0, row?.offset || 0)};
 }
 
 export async function refreshPeriod(crm, db, period, force = false) {

@@ -147,8 +147,11 @@ function fixture() {
   addCI("ci-missing-staff", "missing-staff", ms(11, 11), ms(11, 11), [{orderLine: "re-line-3", amount: 80}]);
   addCI("ci-multi", "multi", ms(11, 13), ms(11, 13), [{orderLine: "multi-1", amount: 50}, {orderLine: "multi-2", amount: 70}]);
   addCI("ci-ce", "ce", ms(11, 12), ms(11, 12), [{orderLine: "ce-line", amount: 60}]);
-  data.commercial_invoice.find(ci => ci._id === "ci-ce").currency = "SGD";
+  Object.assign(data.commercial_invoice.find(ci => ci._id === "ci-ce"), {currency: "SGD", type: "other_invoice"});
+  data.commercial_invoice.find(ci => ci._id === "ci-first-2").type = "other_invoice";
   addCI("ci-other", "other", ms(11, 14), ms(11, 14), [{orderLine: "other-line", amount: 90}]);
+  addCI("ci-cancelled", "other", ms(11, 16), ms(11, 16), [{orderLine: "other-line", amount: 90}]);
+  Object.assign(data.commercial_invoice.find(ci => ci._id === "ci-cancelled"), {type: "other_invoice", status: "cancelled"});
   data.commercial_invoice.find(ci => ci._id === "ci-missing-staff").customer = ref("not-assigned");
   data.order_fulfillment_line.find(line => line._id === "ci-multi-fulfillment-1").fulfilled_at = null;
   for (let index = 0; index < 100; index++) {
@@ -288,6 +291,12 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     const restarted = await get("/api/finance/refresh", {period: "2026-11"});
     assert.equal(restarted.scanned, 100, "旧口径的未完成批次从月初重算");
     await refresh("2026-11");
+    env.DB.prepare("UPDATE invoice_refresh SET completed_policy_version=2 WHERE period='2026-11'").bind().run();
+    const priorScope = await get("/api/finance/status?period=2026-11");
+    assert.equal(priorScope.ready, true);
+    assert.equal(priorScope.invoice_scope_stale, true);
+    assert.equal(priorScope.settlement_stale, false);
+    await refresh("2026-11");
     env.DB.prepare(`UPDATE invoice_commission_entry SET currency='SGD' WHERE ci_id='ci-ce'`).bind().run();
     env.DB.prepare("UPDATE invoice_refresh SET completed_policy_version=0 WHERE period='2026-11'").bind().run();
     const oldMonth = await get("/api/finance/overview?period=2026-11");
@@ -325,6 +334,7 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     assert.equal(first1.signing_fee, 500);
     assert.equal(first1.data.kit_policy, KIT_POLICY);
     assert.equal(first2.signing_fee, 0);
+    assert.ok(first2.commission_amount > 0, "非订单类首包发票可以计提");
     assert.equal(reorder.commission_amount, converted(39.045));
     assert.equal(missingStaff.commission_amount, null);
     assert.ok(missingStaff.issues.includes("CI 门店的销售归属缺失或不唯一"));
@@ -337,7 +347,7 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     assert.equal(sgd.data.fx.original_currency, "SGD");
     assert.equal(sgd.commission_amount, Number((6 * 517.93 / 730.6).toFixed(6)));
     assert.equal(november.items.find(row => row.ci_id === "ci-other").commission_amount, converted(9));
-    assert.ok(!november.items.some(row => row.ci_id.startsWith("unlisted-ce-") || row.ci_id === "ci-next-month" || row.ci_id === "ci-hidden"));
+    assert.ok(!november.items.some(row => row.ci_id.startsWith("unlisted-ce-") || ["ci-next-month", "ci-hidden", "ci-cancelled"].includes(row.ci_id)));
     assert.equal((await get("/api/finance/accruals?period=2026-11&status=review&q=SO-MULTI")).total, 1);
     const trend = await get("/api/finance/trend?period=2026-11");
     assert.equal(trend.months[0].ready, false);
