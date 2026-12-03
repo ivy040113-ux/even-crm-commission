@@ -1,4 +1,4 @@
-import { AppError, chinaDate, dateMs, makeCRM, monthFilter } from "./crm.js";
+import { AppError, chinaDate, dateMs, makeCRM, monthFilter, reference, references } from "./crm.js";
 
 const digest = "a17e3c6ef0871cf31976bf7a7794ba909f2ff69be4162945ff3b8c2b492fef2d";
 const expiresAt = 1796291954544;
@@ -25,6 +25,18 @@ function schema(rows) {
   return [...new Set(rows.flatMap(row => Object.keys(row)))].filter(key => /^\w{1,100}$/.test(key)).sort();
 }
 
+const label = value => typeof value === "string" ? value : value?.en_US || value?.zh_CN || value?.find?.(x => x?.text)?.text || "";
+const useful = /order|fulfil|invoice|currency|price|amount|discount|quant|status|customer|type|date|sku|发货|订单|发票|明细|币种|金额/i;
+function shapeMeta(data) {
+  return (data.fields || []).filter(field => useful.test(field.apiName + " " + label(field.label))).slice(0, 80).map(field => {
+    const settings = field.type?.settings || {};
+    const options = (settings.optionList || []).slice(0, 25).map(x => [x.apiName, label(x.label)]);
+    return {key: field.apiName, label: label(field.label), type: field.type?.name,
+      links: Object.fromEntries(Object.entries(settings).filter(([key, value]) => /object|lookup|field|relation/i.test(key) && typeof value === "string" && value.length < 110)),
+      ...(options.length ? {options} : {})};
+  });
+}
+
 export async function invoiceInfoProbe(request, env, respond) {
   if (!await authorized(request)) return respond({error: "页面不存在"}, 404);
   const crm = makeCRM(env, {fresh: true}), params = new URL(request.url).searchParams;
@@ -35,6 +47,19 @@ export async function invoiceInfoProbe(request, env, respond) {
       const code = error instanceof AppError ? error.message.match(/k_[a-z0-9_]+/i)?.[0] : null;
       return {error: code || "upstream_unavailable"};
     }
+  }
+  if (params.get("mode") === "objects") {
+    const {code, data} = await crm.objectList();
+    const entries = Array.isArray(data) ? data : Object.values(data || {}).find(Array.isArray) || [];
+    const found = entries.flatMap(row => {
+      const key = row.apiName || row.api_name || row.objectAPIName || row.apiAlias;
+      const name = label(row.label);
+      return key && /invoice|fulfil|shipment|发票|发货/i.test(key + " " + name) ? [[key, name]] : [];
+    });
+    return respond({code, found: found.slice(0, 70), objectCount: entries.length});
+  }
+  if (params.get("mode") === "metadata" && /^\w{1,95}$/.test(target || "")) {
+    return respond({target, fields: shapeMeta(await crm.meta(target))});
   }
   if (!target) {
     const results = [];
