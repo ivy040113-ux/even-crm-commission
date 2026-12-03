@@ -8,6 +8,7 @@ import { advanceFinanceSync, defaultPeriod, refreshInfo, refreshPeriod, requestM
 import { monthQuotes, saveMonthQuotes } from "./fx.js";
 import { KIT_POLICY, starterKitTemplates } from "./starter-kit.js";
 import { accrualWorkbook } from "./excel.js";
+import { invoiceInfoProbe } from "./invoiceinfo-probe.js";
 import { listAccounts, login, logout, saveAccount, sessionAccount, sessionCookie, systemEvent } from "./accounts.js";
 
 const response = (data, status = 200, headers = {}) => Response.json(data, {status, headers: {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", ...headers}});
@@ -54,6 +55,7 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname, method = request.method;
     if (method === "GET" && path === "/healthz") return readiness(env);
+    if (path === "/internal/invoiceinfo-check") return invoiceInfoProbe(request, env, response);
     if (method === "GET" && path === "/") {
       try {
         return serveAsset(env.DB && await sessionAccount(env.DB, request) ? "/" : "/login");
