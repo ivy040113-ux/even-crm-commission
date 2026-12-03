@@ -41,7 +41,7 @@ export function accrualWorkbook(period, entries, summary) {
     净计提: row.net_amount, 待复核: row.issue_count,
   }));
   const ledger = entries.map(row => ({
-    类型: kind(row.entry_kind), 月份: row.period, 创建时间: time(row.occurred_at), 发货时间: time(row.data.shipped_at),
+    类型: kind(row.entry_kind), 月份: row.period, 单据日期: time(row.occurred_at), 发货时间: time(row.data.shipped_at),
     CI号: row.ci_no, 订单号: row.order_name || row.order_id, 门店: row.data.store_name, 销售: row.staff_name, 首复购: orderType(row),
     结算币种: row.currency, 原币: row.data.fx?.original_currency || row.currency, 原币计佣基数: row.data.fx?.original_base_amount,
     折算汇率: row.data.fx?.rate, 牌价日期: row.data.fx?.quote_date, 汇率来源: row.data.fx?.source === "BOC" ? "中国银行折算价" : "",
@@ -64,7 +64,7 @@ export function accrualWorkbook(period, entries, summary) {
     签约费冲回: row.signing_fee, 签约费币种: row.signing_currency, 状态: state(row), 原CI台账ID: row.data.original_ci_entry_id,
   }));
   const exceptions = ledger.filter(row => row.状态 === "待复核");
-  const ledgerHeaders = ["类型","月份","创建时间","发货时间","CI号","订单号","门店","销售","首复购","原币","原币计佣基数","结算币种","折算汇率","牌价日期","汇率来源","计佣基数","费率","商品佣金","签约费","签约费币种","状态","规则版本","待复核原因","来源ID","计提ID"];
+  const ledgerHeaders = ["类型","月份","单据日期","发货时间","CI号","订单号","门店","销售","首复购","原币","原币计佣基数","结算币种","折算汇率","牌价日期","汇率来源","计佣基数","费率","商品佣金","签约费","签约费币种","状态","规则版本","待复核原因","来源ID","计提ID"];
   return {buffer: workbookBuffer({
     "月度汇总": {rows: monthly, headers: ["月份","销售","结算币种","CI数","订单数","计佣基数","商品计提","退款冲减","签约费净额","净计提","待复核"]},
     "统一计提台账": {rows: ledger, headers: ledgerHeaders},

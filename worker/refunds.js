@@ -1,8 +1,6 @@
-import { chinaDate, dateMs, monthCheck, monthFilter, number, reference, references } from "./crm.js";
+import { chinaDate, dateMs, invoiceInfoObject, monthCheck, monthFilter, number, reference, references } from "./crm.js";
 import { calculateAccruals } from "./accruals.js";
 import { isValidCommissionOrder } from "./commission-engine.js";
-import { sourceEntry } from "./fx.js";
-import { ciEntriesForOrders } from "./ledger.js";
 import { round, rules } from "./rules.js";
 import { KIT_POLICY } from "./starter-kit.js";
 
@@ -68,15 +66,8 @@ export async function calculateRefunds(crm, db, period, offset) {
   const orderMap = byId(orders);
   const refundsConfirmed = new Set(afterSales.filter(row => row.refund_status === "refunded").map(row => reference(row.order)));
   const details = [...byId([...allDetails, ...selectedDetails]).values()];
-  const [originalCIs, prior] = await Promise.all([
-    crm.related("commercial_invoice", "order", requestedOrders), ciEntriesForOrders(db, requestedOrders),
-  ]);
-  const historical = new Map(prior.map(sourceEntry).filter(row => !row.issues.length && row.data.attribution === "ci_store")
-    .map(row => [row.ci_id, row]));
-  const entries = (await calculateAccruals(crm, db, originalCIs)).map(row => {
-    const saved = historical.get(row.ci_id);
-    return saved?.order_kind === row.order_kind ? saved : row;
-  });
+  const originalInvoices = await crm.related(invoiceInfoObject, "order", requestedOrders);
+  const entries = await calculateAccruals(crm, db, originalInvoices);
   const allNotes = byId([...await crm.related("credit_note", "_id", ids(details.map(detail => reference(detail.lookup_1e244ada11f))), {lookup: false}), ...current]);
   const linesByOrder = new Map(), allocations = new Map(), reversed = new Set(), rows = [];
   for (const entry of entries.filter(row => !row.issues.length && row.commission_amount !== null)) {

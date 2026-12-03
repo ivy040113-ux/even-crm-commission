@@ -3,14 +3,17 @@ const pageSize = 100;
 const memo = new Map();
 let auth;
 
+// CRM exposes the InvoiceInfo export under this API name.
+export const invoiceInfoObject = "commercial_invoice";
+
 export const fields = {
   order: ["_id","_updatedAt","name","customer","order_type","created_time"],
   order_details: ["_id","order","lineitem_sku","lineitem_title","lineitem_quantity"],
   sales_staff: ["_id","sales_agent","status"],
   customer: ["_id","client_name","sales_consultant"],
-  commercial_invoice: ["_id","_createdAt","ci_no","customer","order","type","currency","status","subtotal_amount"],
+  [invoiceInfoObject]: ["_id","_createdAt","invoice_date","ci_no","customer","order","type","currency","status","subtotal_amount"],
   commercial_invoice_item: ["_id","commercial_invoice","order_detail","fulfillment_line","quantity","unit_price","discount","amount"],
-  order_fulfillment_line: ["_id","fulfilled_at","fulfilled_quantity","commercial_invoice"],
+  order_fulfillment_line: ["_id","fulfilled_at","fulfilled_quantity","commercial_invoice","order","order_detail","status"],
   after_sales_order: ["_id","_createdAt","as_id","order","refund","refund_status","description","currency_code"],
   credit_note: ["_id","_createdAt","_updatedAt","cn_no","order_no","amount","status","currency_code"],
   refund_details: ["_id","_createdAt","order_no","lookup_1e244ada11f","description","qty","sku","unit_price","refund_amount"],
@@ -95,7 +98,7 @@ async function fetchJson(url, headers, body) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
   try {
-    const resp = await fetch(url, {method:body===undefined?"GET":"POST",headers:{"Content-Type":"application/json",...headers},
+    const resp = await fetch(url, {method:"POST",headers:{"Content-Type":"application/json",...headers},
       body:JSON.stringify(body),signal:controller.signal,redirect:"manual"});
     if (resp.status>=300 && resp.status<400) throw new AppError("飞书 CRM 返回了意外的跳转响应",502);
     if (!resp.ok) throw new AppError(`飞书 CRM 请求失败 (HTTP ${resp.status})`,502);
@@ -142,16 +145,6 @@ async function token(env) {
 export function makeCRM(env, {fresh = false} = {}) {
   const namespace = env.CRM_NAMESPACE || "package_c528e4__c";
   return {
-    async meta(object) {
-      const result = await fetchJson(`${base}/api/data/v1/namespaces/${namespace}/meta/objects/${object}`,
-        {Authorization: await token(env)});
-      return result.data || {};
-    },
-    async objectList() {
-      const result = await fetchJson(`${base}/api/data/v1/namespaces/${namespace}/meta/objects`,
-        {Authorization: await token(env)});
-      return {code: result.code, data: result.data};
-    },
     async query(object, options = {}) {
       const { select=fields[object], conditions=[], expression=conditions.map((_,i)=>i+1).join(" AND "), orderBy=[],
         offset=0, size=pageSize, count=false, cacheMs=45000 } = options;

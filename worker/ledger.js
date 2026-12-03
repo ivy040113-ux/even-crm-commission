@@ -35,11 +35,12 @@ export function serializeEntries(rows) {
 export async function completeInvoiceMonth(db, period, runId, lease, refunds) {
   const held = "EXISTS (SELECT 1 FROM invoice_refresh WHERE period=? AND run_id=? AND lease_until=?)";
   const guard = [period, runId, lease];
+  // Correcting an invoice date can move the same entry between saved months.
   await db.batch([
     statement(db, `DELETE FROM ${table} WHERE period=? AND ${held}`, period, ...guard),
-    statement(db, `INSERT INTO ${table}(${columns.join(",")}) SELECT ${rowValues}
+    statement(db, `INSERT OR REPLACE INTO ${table}(${columns.join(",")}) SELECT ${rowValues}
       FROM invoice_refresh_page p, json_each(p.data) WHERE p.period=? AND p.run_id=? AND ${held}`, period, runId, ...guard),
-    statement(db, `INSERT INTO ${table}(${columns.join(",")}) SELECT ${rowValues} FROM json_each(?) WHERE ${held}`,
+    statement(db, `INSERT OR REPLACE INTO ${table}(${columns.join(",")}) SELECT ${rowValues} FROM json_each(?) WHERE ${held}`,
       serializeEntries(refunds), ...guard),
     statement(db, `DELETE FROM invoice_refresh_page WHERE period=? AND ${held}`, period, ...guard),
     statement(db, `UPDATE invoice_refresh SET refreshed_at=?,completed_revision=run_revision,completed_fx_revision=run_fx_revision,

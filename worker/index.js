@@ -1,14 +1,13 @@
 import assets from "site-assets";
 import brandLogo from "../web/even-realities.png";
 import brandIcon from "../web/even-realities-icon.png";
-import { AppError, configured, currentMonth, makeCRM, monthCheck, relativeMonth } from "./crm.js";
+import { AppError, configured, currentMonth, invoiceInfoObject, makeCRM, monthCheck, relativeMonth } from "./crm.js";
 import { all, configuredPeople, one, rules, saveRefundAlias, saveReview, saveSkuRule, saveStaffRule, staffRuleHistory } from "./rules.js";
 import { commissionDetail, entriesForPeriod, listEntries, listExceptions, monthlyTrend, overview } from "./ledger.js";
 import { advanceFinanceSync, defaultPeriod, refreshInfo, refreshPeriod, requestMonth } from "./refresh.js";
 import { monthQuotes, saveMonthQuotes } from "./fx.js";
 import { KIT_POLICY, starterKitTemplates } from "./starter-kit.js";
 import { accrualWorkbook } from "./excel.js";
-import { invoiceInfoProbe } from "./invoiceinfo-probe.js";
 import { listAccounts, login, logout, saveAccount, sessionAccount, sessionCookie, systemEvent } from "./accounts.js";
 
 const response = (data, status = 200, headers = {}) => Response.json(data, {status, headers: {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", ...headers}});
@@ -40,7 +39,7 @@ async function readiness(env) {
     const crm = makeCRM(env, {fresh: true});
     const [staff, invoices] = await Promise.all([
       crm.query("sales_staff", {select: ["_id"], size: 1}),
-      crm.query("commercial_invoice", {select: ["_id"], size: 1}),
+      crm.query(invoiceInfoObject, {select: ["_id"], size: 1}),
       one(env.DB, "SELECT COUNT(*) count FROM invoice_refresh"),
     ]);
     return response({ready: true, database: "ready", crm: "connected", has_staff: staff.items.length > 0, has_invoices: invoices.items.length > 0});
@@ -55,7 +54,6 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname, method = request.method;
     if (method === "GET" && path === "/healthz") return readiness(env);
-    if (path === "/internal/invoiceinfo-check") return invoiceInfoProbe(request, env, response);
     if (method === "GET" && path === "/") {
       try {
         return serveAsset(env.DB && await sessionAccount(env.DB, request) ? "/" : "/login");

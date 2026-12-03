@@ -80,8 +80,8 @@ function setStatus(selector, refreshed) {
     : refreshed?.preview ? "阶段结果，整月数据仍在更新" : "";
   if (refreshed?.settlement_stale) element.textContent = refreshed.ready ? "结算币种重算中 · 下方为上次保存结果"
     : refreshed.preview ? "正在重算 · 当前为已读取的结算数据" : "正在按 EUR / USD 重算";
-  if (refreshed?.invoice_scope_stale) element.textContent = refreshed.ready ? "正在补拉所有发票类型 · 下方为上次保存结果"
-    : refreshed.preview ? "正在补拉所有发票类型 · 当前为阶段结果" : "正在补拉所有发票类型";
+  if (refreshed?.invoice_scope_stale) element.textContent = refreshed.ready ? "正在按 InvoiceInfo 发票日期重算 · 下方为上次保存结果"
+    : refreshed.preview ? "正在按 InvoiceInfo 发票日期重算 · 当前为阶段结果" : "正在按 InvoiceInfo 发票日期重算";
   element.hidden = !element.textContent;
 }
 
@@ -253,7 +253,7 @@ async function loadAccruals() {
     <td class="num">${row.signing_fee ? money(row.signing_fee, row.signing_currency) : fmt(row.signing_fee)}</td><td>${esc(row.currency || "—")}</td>
     <td class="num">${row.rate == null ? "—" : `${fmt(row.rate * 100)}%`}</td>
     <td>${row.issues.length ? `<span class="tag warn" title="${esc(row.issues.join("；"))}">待复核</span>` : `<span class="tag ok">${row.entry_kind === "ci" ? "已计提" : "已冲减"}</span>`}</td></tr>`).join("");
-  $("#accrualsTable").innerHTML = `<thead><tr><th>CI / 单据</th><th>创建时间</th><th>发货日期</th><th>订单号</th><th>门店</th><th>销售</th><th>首复购</th>
+  $("#accrualsTable").innerHTML = `<thead><tr><th>CI / 单据</th><th>单据日期</th><th>发货日期</th><th>订单号</th><th>门店</th><th>销售</th><th>首复购</th>
     <th class="num">计佣基数</th><th class="num">商品计提</th><th class="num">签约费</th><th>结算币种</th><th class="num">费率</th><th>状态</th></tr></thead>
     <tbody>${rows || emptyRow(13, data.refreshed.ready ? "暂无匹配记录" : "正在准备月度计提…")}</tbody>`;
 }
@@ -275,7 +275,8 @@ function openEntry(id) {
   const fxRate = fx?.rate ? `1 ${originalCurrency} = ${fmt(fx.rate, 10)} ${row.currency}` : fx?.issue || "—";
   const info = [["记录类型", ENTRY_KIND[row.entry_kind] || row.entry_kind], ["期间", row.period], ["订单", row.order_name || row.order_id],
     ["CI / Credit Note", row.ci_no || row.data.cn_no || "—"], ["销售", row.staff_name || "—"], ["首复购", ORDER_KIND[row.order_kind] || "—"],
-    ["创建时间", dateTime(row.occurred_at)], ["发货日期", dateTime(row.data.shipped_at)], ["门店", row.data.store_name || "—"], ["原订单日期", dateTime(row.order_date)],
+    [row.entry_kind === "ci" && row.data.invoice_date ? "发票日期" : "创建时间", dateTime(row.occurred_at)],
+    ...(row.data.source_created_at ? [["发票创建时间", dateTime(row.data.source_created_at)]] : []), ["发货日期", dateTime(row.data.shipped_at)], ["门店", row.data.store_name || "—"], ["原订单日期", dateTime(row.order_date)],
     ["原币", originalCurrency || "—"], ["结算币种", fx ? row.currency || "—" : "旧口径"],
     ...(fx ? [["原币计佣基数", money(fx.original_base_amount, originalCurrency)], ["折算汇率", fxRate], ["中行折算价日期", fx.quote_date || "—"]] : []),
     ["计提基数", money(row.base_amount, row.currency)], ["费率", row.rate === null ? "—" : `${fmt(row.rate * 100)}%`],
@@ -334,7 +335,7 @@ async function loadExceptions() {
   setStatus("#exceptionFreshness", data.refreshed);
   const rows = items.map(row => `<tr><td><button class="btn btn-mini" data-action="open-entry" data-id="${esc(row.entry_id)}">${esc(row.order_name || row.order_id)}</button><div class="tiny">${esc(row.ci_no || row.data.cn_no || "—")}</div></td>
     <td>${esc(row.staff_name || "—")}</td><td><details class="issue-details"><summary>${row.issues.length} 项原因</summary><ul>${row.issues.map(issue => `<li>${esc(issue)}</li>`).join("")}</ul></details></td><td>${dateTime(row.occurred_at)}</td></tr>`).join("");
-  $("#exceptionsTable").innerHTML = `<thead><tr><th>订单 / 单据</th><th>销售</th><th>异常原因</th><th>创建时间</th></tr></thead><tbody>${rows || emptyRow(4, data.refreshed.ready ? "本月暂无异常" : "等待更多数据…")}</tbody>`;
+  $("#exceptionsTable").innerHTML = `<thead><tr><th>订单 / 单据</th><th>销售</th><th>异常原因</th><th>单据日期</th></tr></thead><tbody>${rows || emptyRow(4, data.refreshed.ready ? "本月暂无异常" : "等待更多数据…")}</tbody>`;
 }
 
 async function loadStaffRules() {
