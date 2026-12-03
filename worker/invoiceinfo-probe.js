@@ -1,13 +1,14 @@
-import { AppError, makeCRM, monthFilter } from "./crm.js";
+import { AppError, chinaDate, dateMs, makeCRM, monthFilter } from "./crm.js";
 
 const digest = "a17e3c6ef0871cf31976bf7a7794ba909f2ff69be4162945ff3b8c2b492fef2d";
 const expiresAt = 1796291954544;
 const period = "2026-10";
-const candidates = ["invoice_info", "invoice", "invoiceinfo", "order_invoice", "invoice_information"];
+const candidates = ["invoice_details", "invoice_info", "invoice", "invoiceinfo", "order_invoice", "invoice_information", "invoice__c", "invoice_info__c", "order_invoice_info"];
 const fieldOptions = {
-  invoice: ["name", "invoice_no", "order", "order_no", "customer", "type", "status", "invoice_date", "currency", "currency_code", "subtotal_amount", "total_amount", "fulfillment", "fulfillment_line", "commercial_invoice"],
+  invoice: ["name", "invoice_no", "invoice_id", "order", "order_no", "order_name", "customer", "type", "status", "invoice_date", "created_time", "currency", "currency_code", "subtotal_amount", "total_amount", "fulfillment", "fulfillment_line", "commercial_invoice", "after_sales_order"],
   order: ["currency", "currency_code", "order_currency", "currency_type"],
-  order_fulfillment_line: ["order", "order_detail", "order_line", "invoice", "invoice_info", "commercial_invoice", "fulfilled_at", "fulfilled_quantity", "sku", "quantity", "amount", "unit_price", "discount", "currency"],
+  order_fulfillment_line: ["order", "order_detail", "order_line", "invoice", "invoice_info", "invoice_details", "commercial_invoice", "fulfilled_at", "fulfilled_quantity", "sku", "quantity", "amount", "unit_price", "discount", "currency"],
+  order_details: ["order", "lineitem_sku", "lineitem_quantity", "lineitem_price", "lineitem_discount", "lineitem_amount", "unit_price", "discount", "amount", "currency", "invoice_details"],
 };
 
 async function authorized(request) {
@@ -36,15 +37,37 @@ export async function invoiceInfoProbe(request, env, respond) {
     }
   }
   if (!target) {
-    const results = await Promise.all(candidates.map(async object => {
-      const recent = await inspect(object, {select: ["_id", "_createdAt"], count: true, conditions: monthFilter("_createdAt", period, object)});
-      return recent.error ? {object, error: recent.error} : {object, total: recent.total, sampled: recent.items.length};
-    }));
+    const results = [];
+    for (let offset = 0; offset < candidates.length; offset += 3) results.push(...await Promise.all(candidates.slice(offset, offset + 3).map(async object => {
+      const overall = await inspect(object, {select: ["_id"], count: true});
+      return overall.error ? {object, error: overall.error} : {object, total: overall.total, sampled: overall.items.length};
+    })));
     return respond({results});
   }
-  if (!candidates.includes(target) && !["order", "order_fulfillment_line", "invoice_item", "invoice_info_item", "invoice_line", "invoice_detail", "invoice_details"].includes(target))
+  if (!candidates.includes(target) && !["order", "order_details", "order_fulfillment_line", "invoice_item", "invoice_info_item", "invoice_line", "invoice_detail", "invoice_details_item", "invoice_details_line"].includes(target))
     return respond({error: "unsupported"}, 400);
   const names = fieldOptions[target] || fieldOptions.invoice;
+  if (params.get("mode") === "fields") {
+    const result = {};
+    for (let offset = 0; offset < names.length; offset += 3) await Promise.all(names.slice(offset, offset + 3).map(async field => {
+      const res = await inspect(target, {select: ["_id", field]});
+      if (!res.error) result[field] = {present: res.items.filter(row => row[field] != null && row[field] !== "").length,
+        shape: [...new Set(res.items.filter(row => row[field] != null).map(row => Array.isArray(row[field]) ? "array" : typeof row[field]))]};
+    }));
+    return respond({target, result});
+  }
+  if (params.get("mode") === "dates" && candidates.includes(target)) {
+    const dates = {};
+    for (const col of ["_createdAt", "invoice_date", "created_time"]) {
+      const ordered = [{field: col, direction: "desc"}];
+      const last = await inspect(target, {select: ["_id", col], orderBy: ordered, size: 1});
+      if (last.error) { dates[col] = last.error; continue; }
+      const recent = await inspect(target, {select: ["_id"], count: true, size: 1, conditions: monthFilter(col, period, target)});
+      const stamp = dateMs(last.items[0]?.[col]);
+      dates[col] = {latestMonth: stamp ? chinaDate(stamp).slice(0, 7) : null, october: recent.total ?? recent.error ?? null};
+    }
+    return respond({target, dates});
+  }
   const result = await inspect(target, {select: ["_id", "_createdAt", ...names], count: true});
   const broad = await inspect(target, {select: [], count: true});
   const bare = !broad.error ? broad : await inspect(target, {select: ["_id"], count: true});
