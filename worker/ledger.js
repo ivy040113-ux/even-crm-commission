@@ -38,7 +38,7 @@ export async function completeInvoiceMonth(db, period, runId, lease, refunds) {
     statement(db, `INSERT INTO ${table}(${columns.join(",")}) SELECT ${rowValues} FROM json_each(?) WHERE ${held}`,
       serializeEntries(refunds), ...guard),
     statement(db, `DELETE FROM invoice_refresh_page WHERE period=? AND ${held}`, period, ...guard),
-    statement(db, `UPDATE invoice_refresh SET refreshed_at=?,completed_revision=run_revision,
+    statement(db, `UPDATE invoice_refresh SET refreshed_at=?,completed_revision=run_revision,completed_fx_revision=run_fx_revision,
       completed_policy_version=run_policy_version,run_id=NULL,offset=0,lease_until=0
       WHERE period=? AND run_id=? AND lease_until=?`, Date.now(), ...guard),
   ]);
@@ -100,12 +100,13 @@ export async function overview(db, period) {
       FROM ${visible} WHERE period=? AND staff_id<>'unassigned' AND entry_kind<>'signing_reversal'
       UNION ALL
       SELECT staff_id,staff_name,signing_currency,NULL,NULL,0,0,0,signing_fee,0
-      FROM ${visible} WHERE period=? AND staff_id<>'unassigned' AND issues='[]' AND signing_fee<>0)
+      FROM ${visible} WHERE period=? AND staff_id<>'unassigned' AND signing_fee<>0)
       SELECT staff_id,MAX(staff_name) staff_name,currency,COUNT(DISTINCT ci) ci_count,COUNT(DISTINCT order_no) order_count,
         SUM(base) base_amount,SUM(shipment) shipment_amount,SUM(refund) refund_amount,SUM(signing) signing_fee,SUM(review) issue_count
       FROM grouped GROUP BY staff_id,currency ORDER BY staff_name,currency`, period, period),
     one(db, `SELECT COUNT(DISTINCT CASE WHEN entry_kind='ci' AND issues='[]' THEN ci_id END) ci_count,
-      COUNT(CASE WHEN issues<>'[]' THEN 1 END) issue_count FROM ${visible} WHERE period=?`, period),
+      COUNT(CASE WHEN issues<>'[]' THEN 1 END) issue_count,
+      COUNT(json_extract(data,'$.fx.issue')) fx_pending FROM ${visible} WHERE period=?`, period),
   ]);
   const staff = rows.map(row => ({...row, net_amount: round((row.shipment_amount || 0) + (row.refund_amount || 0) + (row.signing_fee || 0))}));
   const totalsByCurrency = new Map();
@@ -114,7 +115,7 @@ export async function overview(db, period) {
     for (const field of ["shipment_amount", "refund_amount", "signing_fee", "net_amount"]) entry[field] = round(entry[field] + (row[field] || 0));
     totalsByCurrency.set(row.currency, entry);
   }
-  return {period, ci_count: counts.ci_count, issue_count: counts.issue_count, staff, totals: [...totalsByCurrency.values()]};
+  return {period, ci_count: counts.ci_count, issue_count: counts.issue_count, fx_pending: counts.fx_pending, staff, totals: [...totalsByCurrency.values()]};
 }
 
 export async function monthlyTrend(db, period) {

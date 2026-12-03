@@ -9,7 +9,7 @@ import { checkStarterKit, KIT_POLICY, starterKitReviewApproved, starterKitTempla
 
 function sqlite() {
   const db = new DatabaseSync(":memory:");
-  for (const file of ["0000_commission", "0001_live_previews", "0002_staff_visibility", "0003_order_commission_rule", "0004_unified_commission_ledger", "0005_invoice_accrual_only", "0006_monthly_ci_refresh", "0007_accounts", "0008_sales_staff_scope"]) {
+  for (const file of ["0000_commission", "0001_live_previews", "0002_staff_visibility", "0003_order_commission_rule", "0004_unified_commission_ledger", "0005_invoice_accrual_only", "0006_monthly_ci_refresh", "0007_accounts", "0008_sales_staff_scope", "0009_month_end_fx"]) {
     db.exec(readFileSync(`drizzle/${file}.sql`, "utf8"));
   }
   return {
@@ -66,7 +66,7 @@ test("系统账号登录、后台鉴权、权限限制及账号停用", async ()
   const financeCookie = finance.headers.get("Set-Cookie").split(";")[0];
   const get = (path, cookie) => worker.fetch(new Request(origin + path, {headers: {Cookie: cookie}}), env);
   assert.equal((await get("/api/finance/rules/kits", financeCookie)).status, 200);
-  for (const route of ["/api/admin/accounts", "/api/admin/logs", "/api/finance/audit"]) {
+  for (const route of ["/api/admin/accounts", "/api/admin/logs", "/api/finance/audit", "/api/admin/month-end-quotes?period=2026-11"]) {
     assert.equal((await get(route, financeCookie)).status, 403);
     assert.equal((await get(route, adminCookie)).status, 200);
   }
@@ -105,7 +105,7 @@ function fixture() {
     credit_note: [
       {_id: "cn1", cn_no: "CN-USED", order_no: [ref("reorder")], status: "used", currency_code: "USD", _createdAt: ms(12, 5)},
       {_id: "cn2", cn_no: "CN-NO-CI", order_no: [ref("no-ci")], status: "active", currency_code: "USD", _createdAt: ms(12, 6)},
-      {_id: "cn-ce", order_no: [ref("ce")], status: "used", currency_code: "USD", _createdAt: ms(12, 6)},
+      {_id: "cn-ce", order_no: [ref("ce")], status: "used", currency_code: "SGD", _createdAt: ms(12, 6)},
     ],
     refund_details: [
       {_id: "rd1", order_no: ref("reorder"), lookup_1e244ada11f: ref("cn1"), sku: "10110031", description: "旧编码镜框", qty: 1, unit_price: 100.70, refund_amount: 100.70, _createdAt: ms(12, 5)},
@@ -147,6 +147,7 @@ function fixture() {
   addCI("ci-missing-staff", "missing-staff", ms(11, 11), ms(11, 11), [{orderLine: "re-line-3", amount: 80}]);
   addCI("ci-multi", "multi", ms(11, 13), ms(11, 13), [{orderLine: "multi-1", amount: 50}, {orderLine: "multi-2", amount: 70}]);
   addCI("ci-ce", "ce", ms(11, 12), ms(11, 12), [{orderLine: "ce-line", amount: 60}]);
+  data.commercial_invoice.find(ci => ci._id === "ci-ce").currency = "SGD";
   addCI("ci-other", "other", ms(11, 14), ms(11, 14), [{orderLine: "other-line", amount: 90}]);
   data.commercial_invoice.find(ci => ci._id === "ci-missing-staff").customer = ref("not-assigned");
   data.order_fulfillment_line.find(line => line._id === "ci-multi-fulfillment-1").fulfilled_at = null;
@@ -224,7 +225,7 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
   await authenticate();
   const call = async (path, body) => {
     const response = await worker.fetch(new Request(`https://unit.invalid${path}`, {method: body ? "POST" : "GET", body: body ? JSON.stringify(body) : undefined,
-      headers: {Cookie: cookie}}), env);
+      headers: {Cookie: cookie, ...(body ? {Origin: origin} : {})}}), env);
     return {response, data: await response.json()};
   };
   const get = async (path, body) => {
@@ -295,20 +296,23 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     now -= 11 * 60_000;
     const novemberOverview = await get("/api/finance/overview?period=2026-11");
     assert.equal(novemberOverview.ci_count, 5, "已配置销售的有效 CI 参与计提");
-    const usd = novemberOverview.staff.find(row => row.currency === "USD");
     const eur = novemberOverview.staff.find(row => row.currency === "EUR");
-    assert.equal(usd.ci_count, 6);
-    assert.equal(usd.order_count, 5);
+    assert.equal(eur.ci_count, 6);
+    assert.equal(eur.order_count, 5);
     assert.equal(eur.signing_fee, 500);
     const november = await get("/api/finance/accruals?period=2026-11");
     const first1 = november.items.find(row => row.ci_id === "ci-first-1"), first2 = november.items.find(row => row.ci_id === "ci-first-2");
     const reorder = november.items.find(row => row.ci_id === "ci-reorder"), missingStaff = november.items.find(row => row.ci_id === "ci-missing-staff");
     assert.equal(first1.period, "2026-11");
-    assert.equal(first1.commission_amount, 10, JSON.stringify(first1));
+    const converted = value => Number((value * 670.8 / 730.6).toFixed(6));
+    assert.equal(first1.commission_amount, converted(10), JSON.stringify(first1));
+    assert.equal(first1.currency, "EUR");
+    assert.equal(first1.data.fx.original_currency, "USD");
+    assert.equal(first1.data.fx.quote_date, "2026-11-30");
     assert.equal(first1.signing_fee, 500);
     assert.equal(first1.data.kit_policy, KIT_POLICY);
     assert.equal(first2.signing_fee, 0);
-    assert.equal(reorder.commission_amount, 39.045);
+    assert.equal(reorder.commission_amount, converted(39.045));
     assert.equal(missingStaff.commission_amount, null);
     assert.ok(missingStaff.issues.includes("CI 门店的销售归属缺失或不唯一"));
     const multi = november.items.find(row => row.ci_id === "ci-multi");
@@ -316,13 +320,16 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     assert.equal(multi.commission_amount, null);
     assert.equal(multi.base_amount, null);
     assert.ok(multi.issues.some(issue => issue.includes("尚未发货")));
-    assert.equal(november.items.find(row => row.ci_id === "ci-ce").commission_amount, 6);
-    assert.equal(november.items.find(row => row.ci_id === "ci-other").commission_amount, 9);
+    const sgd = november.items.find(row => row.ci_id === "ci-ce");
+    assert.equal(sgd.data.fx.original_currency, "SGD");
+    assert.equal(sgd.commission_amount, Number((6 * 517.93 / 730.6).toFixed(6)));
+    assert.equal(november.items.find(row => row.ci_id === "ci-other").commission_amount, converted(9));
     assert.ok(!november.items.some(row => row.ci_id.startsWith("unlisted-ce-") || row.ci_id === "ci-next-month" || row.ci_id === "ci-hidden"));
     assert.equal((await get("/api/finance/accruals?period=2026-11&status=review&q=SO-MULTI")).total, 1);
     const trend = await get("/api/finance/trend?period=2026-11");
     assert.equal(trend.months[0].ready, false);
-    assert.deepEqual(trend.months.at(-1).totals, [{period: "2026-11", currency: "USD", total: usd.shipment_amount}]);
+    assert.equal(trend.months.at(-1).totals[0].currency, "EUR");
+    assert.ok(Math.abs(trend.months.at(-1).totals[0].total - eur.shipment_amount) < 1e-8);
     const oldSnapshot = JSON.stringify(november.items);
     example.order_fulfillment_line.find(line => line._id === "ci-multi-fulfillment-1").fulfilled_at = ms(12, 2);
     assert.equal(JSON.stringify((await get("/api/finance/accruals?period=2026-11")).items), oldSnapshot);
@@ -350,23 +357,38 @@ test("CI 创建月计提、历史费率、退款冲减和四页交付形成闭�
     const late = recalculated.items.find(row => row.ci_id === "ci-multi");
     assert.equal(late.period, "2026-11");
     assert.equal(late.data.shipped_at, ms(12, 2));
-    assert.equal(late.commission_amount, 12);
+    assert.equal(late.commission_amount, converted(12));
     assert.equal((await get("/api/finance/rules/staff/history?staff_id=s1")).items[0].before.reorder_rate, .10);
+    await refresh("2026-12");
+    const pending = await get("/api/finance/accruals?period=2026-12&kind=refund");
+    assert.equal(pending.items.find(row => row.source_id === "rd1").commission_amount, null);
+    assert.ok(pending.items.find(row => row.source_id === "rd1").issues.includes("待月末汇率"));
+    now = ms(12, 31) + 86_400_000;
+    await authenticate();
+    const missingQuotes = await refresh("2026-12");
+    assert.equal(missingQuotes.stale, false);
+    assert.match((await get("/api/finance/accruals?period=2026-12&kind=refund")).items.find(row => row.source_id === "rd1").issues[0], /缺少月末中行折算价/);
+    const rejectedDate = await call("/api/admin/month-end-quotes", {period: "2026-12", quote_date: "2026-12-30", quotes: {USD: 700}});
+    assert.equal(rejectedDate.response.status, 400);
+    await get("/api/admin/month-end-quotes", {period: "2026-12", quote_date: "2026-12-31", quotes: {USD: 700, EUR: 800, SGD: 520}});
+    assert.equal((await get("/api/finance/status?period=2026-12")).settlement_stale, true);
     await refresh("2026-12");
     const december = await get("/api/finance/accruals?period=2026-12&type=ignored&kind=refund");
     const refund = december.items.find(row => row.source_id === "rd1"), unmatched = december.items.find(row => row.source_id === "rd2");
-    assert.equal(refund.commission_amount, -10.07);
+    assert.equal(refund.commission_amount, -8.81125);
+    assert.equal(refund.data.fx.original_currency, "USD");
+    assert.equal(refund.data.fx.quote_date, "2026-12-31");
     assert.equal(refund.staff_id, "s1");
     assert.equal(refund.data.original_sku, "B210M17XXX");
     assert.equal(refund.data.credit_note_status, "used");
-    assert.equal(december.items.find(row => row.source_id === "rd-ce").commission_amount, -6);
+    assert.equal(december.items.find(row => row.source_id === "rd-ce").commission_amount, -3.9);
     assert.equal(unmatched.commission_amount, null);
     assert.equal(unmatched.staff_id, "unassigned");
     assert.match(unmatched.issues[0], /未找到有效原 CI/);
 
     const overview = await get("/api/finance/overview?period=2026-12");
-    assert.equal(overview.totals[0].refund_amount, -16.07);
-    assert.equal(overview.totals[0].net_amount, -16.07);
+    assert.equal(overview.totals[0].refund_amount, -12.71125);
+    assert.equal(overview.totals[0].net_amount, -12.71125);
     assert.equal(overview.issue_count, 2);
     const exceptions = await get("/api/finance/exceptions?period=2026-12&type=shipment&q=CN-NO-CI");
     assert.equal(exceptions.total, 1);
@@ -439,13 +461,14 @@ test("两种首包套餐均允许英法折页任选一件，旧复核按相同�
 
 test("迁移清单完整，新增台账迁移可重复执行", () => {
   const journal = JSON.parse(readFileSync("drizzle/meta/_journal.json", "utf8"));
-  assert.deepEqual(journal.entries.map(entry => entry.tag), ["0000_commission", "0001_live_previews", "0002_staff_visibility", "0003_order_commission_rule", "0004_unified_commission_ledger", "0005_invoice_accrual_only", "0006_monthly_ci_refresh", "0007_accounts", "0008_sales_staff_scope"]);
+  assert.deepEqual(journal.entries.map(entry => entry.tag), ["0000_commission", "0001_live_previews", "0002_staff_visibility", "0003_order_commission_rule", "0004_unified_commission_ledger", "0005_invoice_accrual_only", "0006_monthly_ci_refresh", "0007_accounts", "0008_sales_staff_scope", "0009_month_end_fx"]);
   const db = new DatabaseSync(":memory:");
   for (const file of journal.entries.slice(0, 4)) db.exec(readFileSync(`drizzle/${file.tag}.sql`, "utf8"));
   for (let pass = 0; pass < 2; pass++) {
     for (const file of journal.entries.slice(4, 8)) db.exec(readFileSync(`drizzle/${file.tag}.sql`, "utf8"));
   }
   db.exec(readFileSync("drizzle/0008_sales_staff_scope.sql", "utf8"));
+  db.exec(readFileSync("drizzle/0009_month_end_fx.sql", "utf8"));
   const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='invoice_commission_entry'").get();
   assert.equal(table.name, "invoice_commission_entry");
   db.exec("INSERT INTO invoice_refresh(period,refreshed_at) VALUES('2025-01',1)");

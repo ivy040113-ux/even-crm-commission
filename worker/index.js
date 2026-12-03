@@ -5,6 +5,7 @@ import { AppError, configured, currentMonth, makeCRM, monthCheck, relativeMonth 
 import { all, configuredPeople, one, rules, saveRefundAlias, saveReview, saveSkuRule, saveStaffRule, staffRuleHistory } from "./rules.js";
 import { commissionDetail, entriesForPeriod, listEntries, listExceptions, monthlyTrend, overview } from "./ledger.js";
 import { advanceFinanceSync, defaultPeriod, refreshInfo, refreshPeriod, requestMonth } from "./refresh.js";
+import { monthQuotes, saveMonthQuotes } from "./fx.js";
 import { KIT_POLICY, starterKitTemplates } from "./starter-kit.js";
 import { accrualWorkbook } from "./excel.js";
 import { listAccounts, login, logout, saveAccount, sessionAccount, sessionCookie, systemEvent } from "./accounts.js";
@@ -117,6 +118,11 @@ export default {
         const rows = await all(env.DB, "SELECT * FROM system_event ORDER BY id DESC LIMIT 51 OFFSET ?", (p - 1) * 50);
         return response({items: rows.slice(0, 50), has_more: rows.length > 50});
       }
+      if (path === "/api/admin/month-end-quotes") {
+        if (method === "GET") return response(await monthQuotes(env.DB, periodOf(url)));
+        if (origin !== url.origin) throw new AppError("请求来源无效", 403);
+        return response(await saveMonthQuotes(env.DB, user, await request.json()));
+      }
       const crm = makeCRM(env, {fresh: mutating && path !== "/api/finance/refresh"});
       if (path === "/api/health" && method === "GET") return response({ok: true, has_credentials: configured(env), source: "飞书 CRM API", model: "invoice-accrual-only"});
       if (path === "/api/finance/meta" && method === "GET") {
@@ -166,7 +172,8 @@ export default {
       }
       if (path === "/api/finance/export" && method === "GET") {
         const period = periodOf(url);
-        if (!(await refreshInfo(env.DB, period)).ready) throw new AppError("本月计提正在准备，请稍后导出", 409);
+        const status = await refreshInfo(env.DB, period);
+        if (!status.ready || status.settlement_stale) throw new AppError("本月结算币种正在重算，请稍后导出", 409);
         const [entries, summary] = await Promise.all([entriesForPeriod(env.DB, period), overview(env.DB, period)]);
         const workbook = accrualWorkbook(period, entries, summary);
         return new Response(workbook.buffer, {headers: {"Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

@@ -78,6 +78,7 @@ function setStatus(selector, refreshed) {
   const element = $(selector);
   element.textContent = refreshed?.refreshed_at ? `更新于 ${dateTime(refreshed.refreshed_at)}`
     : refreshed?.preview ? "阶段结果，整月数据仍在更新" : "";
+  if (refreshed?.settlement_stale) element.textContent = "结算币种重算中 · 下方为上次保存结果";
   element.hidden = !element.textContent;
 }
 
@@ -185,11 +186,16 @@ async function loadDashboard() {
   ];
   $("#dashboardTiles").innerHTML = tiles.map(([label, value, style]) => `<div class="tile ${style}"><div class="label">${esc(label)}</div><div class="value ${String(value).length > 18 ? "small" : ""}">${esc(value)}</div></div>`).join("");
   setStatus("#dashboardFreshness", data.refreshed);
+  if (data.fx_pending) {
+    const freshness = $("#dashboardFreshness");
+    freshness.textContent += ` · ${data.fx_pending} 条跨币种记录待汇率，商品计提和退款汇总暂未包含这些金额`;
+    freshness.hidden = false;
+  }
   const rows = data.staff.map(row => `<tr><td><button class="btn btn-mini" data-action="filter-staff" data-id="${esc(row.staff_id)}">${esc(row.staff_name)}</button></td>
     <td>${esc(row.currency || "—")}</td><td class="num">${fmt(row.ci_count, 0)}</td><td class="num">${fmt(row.order_count, 0)}</td>
     <td class="num">${fmt(row.base_amount)}</td><td class="num">${fmt(row.shipment_amount)}</td><td class="num">${fmt(row.refund_amount)}</td>
     <td class="num">${fmt(row.signing_fee)}</td><td class="num strong">${fmt(row.net_amount)}</td><td class="num">${fmt(row.issue_count, 0)}</td></tr>`).join("");
-  $("#dashboardStaff").innerHTML = `<thead><tr><th>销售</th><th>币种</th><th class="num">CI 数</th><th class="num">订单数</th><th class="num">计佣基数</th>
+  $("#dashboardStaff").innerHTML = `<thead><tr><th>销售</th><th>结算币种</th><th class="num">CI 数</th><th class="num">订单数</th><th class="num">计佣基数</th>
     <th class="num">商品计提</th><th class="num">退款冲减</th><th class="num">签约费净额</th><th class="num">净计提</th><th class="num">待复核</th></tr></thead>
     <tbody>${rows || emptyRow(10, data.refreshed.ready ? "本月暂无计提记录" : "正在读取本月计提…")}</tbody>`;
   await loadTrend(period);
@@ -231,7 +237,7 @@ async function loadAccruals() {
   state.accrualPage = data.page; state.accrualPages = data.pages;
   const items = registerRows(data.items);
   $("#accrualCount").textContent = `${data.refreshed.ready ? "共" : "已读取"} ${data.total} 条`;
-  $('[data-action="export-period"]').disabled = !data.refreshed.ready;
+  $('[data-action="export-period"]').disabled = !data.refreshed.ready || data.refreshed.settlement_stale;
   $("#accrualPage").textContent = `第 ${data.pages ? data.page : 0} / ${data.pages} 页`;
   $('[data-action="accruals-prev"]').disabled = data.page <= 1;
   $('[data-action="accruals-next"]').disabled = data.page >= data.pages;
@@ -245,7 +251,7 @@ async function loadAccruals() {
     <td class="num">${row.rate == null ? "—" : `${fmt(row.rate * 100)}%`}</td>
     <td>${row.issues.length ? `<span class="tag warn" title="${esc(row.issues.join("；"))}">待复核</span>` : `<span class="tag ok">${row.entry_kind === "ci" ? "已计提" : "已冲减"}</span>`}</td></tr>`).join("");
   $("#accrualsTable").innerHTML = `<thead><tr><th>CI / 单据</th><th>创建时间</th><th>发货日期</th><th>订单号</th><th>门店</th><th>销售</th><th>首复购</th>
-    <th class="num">计佣基数</th><th class="num">商品计提</th><th class="num">签约费</th><th>币种</th><th class="num">费率</th><th>状态</th></tr></thead>
+    <th class="num">计佣基数</th><th class="num">商品计提</th><th class="num">签约费</th><th>结算币种</th><th class="num">费率</th><th>状态</th></tr></thead>
     <tbody>${rows || emptyRow(13, data.refreshed.ready ? "暂无匹配记录" : "正在准备月度计提…")}</tbody>`;
 }
 
@@ -261,15 +267,20 @@ function kitReviewBox(row) {
 function openEntry(id) {
   const row = state.rowMap.get(id);
   if (!row) return;
+  const fx = row.data.fx;
+  const originalCurrency = fx?.original_currency || row.currency;
+  const fxRate = fx?.rate ? `1 ${originalCurrency} = ${fmt(fx.rate, 10)} ${row.currency}` : fx?.issue || "—";
   const info = [["记录类型", ENTRY_KIND[row.entry_kind] || row.entry_kind], ["期间", row.period], ["订单", row.order_name || row.order_id],
     ["CI / Credit Note", row.ci_no || row.data.cn_no || "—"], ["销售", row.staff_name || "—"], ["首复购", ORDER_KIND[row.order_kind] || "—"],
-    ["创建时间", dateTime(row.occurred_at)], ["发货日期", dateTime(row.data.shipped_at)], ["门店", row.data.store_name || "—"], ["原订单日期", dateTime(row.order_date)], ["原币", row.currency || "—"],
+    ["创建时间", dateTime(row.occurred_at)], ["发货日期", dateTime(row.data.shipped_at)], ["门店", row.data.store_name || "—"], ["原订单日期", dateTime(row.order_date)],
+    ["原币", originalCurrency || "—"], ["结算币种", fx ? row.currency || "—" : "旧口径"],
+    ...(fx ? [["原币计佣基数", money(fx.original_base_amount, originalCurrency)], ["折算汇率", fxRate], ["中行折算价日期", fx.quote_date || "—"]] : []),
     ["计提基数", money(row.base_amount, row.currency)], ["费率", row.rate === null ? "—" : `${fmt(row.rate * 100)}%`],
     ["商品佣金", money(row.commission_amount, row.currency)], ["签约费", row.signing_fee ? money(row.signing_fee, row.signing_currency) : "—"],
   ].map(([label, value]) => `<div class="info-item"><label>${esc(label)}</label><div>${esc(value)}</div></div>`).join("");
   const lines = (row.data.lines || []).map(line => `<tr><td>${esc(line.sku || "—")}<div class="tiny">${esc(line.title || "")}</div></td>
     <td class="num">${fmt(line.order_qty)}</td><td class="num">${fmt(line.qty)}</td><td class="num">${fmt(line.price)}</td>
-    <td class="num">${fmt(line.discount)}</td><td class="num">${money(line.amount, row.currency)}</td>
+    <td class="num">${fmt(line.discount)}</td><td class="num">${money(line.amount, originalCurrency)}</td>
     <td>${line.included ? '<span class="tag ok">计佣</span>' : '<span class="tag">不计</span>'}<div class="tiny">${esc(line.reason || "")}</div></td>
     <td class="tiny">${esc(line.order_line_id || "—")}</td></tr>`).join("");
   const formula = row.commission_amount == null ? "" : `${money(row.base_amount, row.currency)} × ${fmt(row.rate * 100)}% = ${money(row.commission_amount, row.currency)}`;
@@ -327,24 +338,50 @@ async function loadStaffRules() {
   const data = await api("/api/finance/rules/staff");
   state.staffRules = data.items; state.staffDirectory = data.directory;
   const rows = [...data.items].sort((a, b) => a.staff_name.localeCompare(b.staff_name)).map(rule => `<tr><td class="strong">${esc(rule.staff_name)}<div class="tiny">${esc(rule.staff_id)}</div></td>
-    <td class="num">${fmt(rule.starter_rate * 100)}%</td><td class="num">${fmt(rule.reorder_rate * 100)}%</td><td class="num">${money(rule.signing_fee, rule.signing_fee_currency)}</td>
+    <td class="num">${fmt(rule.starter_rate * 100)}%</td><td class="num">${fmt(rule.reorder_rate * 100)}%</td><td>${esc(rule.signing_fee_currency)}</td><td class="num">${fmt(rule.signing_fee)}</td>
     <td><span class="tag ${rule.configured ? "ok" : ""}">${rule.configured ? "已配置" : "预置规则"}</span></td>
     <td><div class="row-actions"><button class="btn btn-mini" data-action="edit-staff-rule" data-id="${esc(rule.staff_id)}">编辑</button><button class="btn btn-mini" data-action="staff-rule-history" data-id="${esc(rule.staff_id)}">变更记录</button></div></td></tr>`).join("");
-  $("#staffRulesTable").innerHTML = `<thead><tr><th>销售</th><th class="num">首包比例</th><th class="num">Reorder 比例</th><th class="num">签约费</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows || emptyRow(6)}</tbody>`;
+  $("#staffRulesTable").innerHTML = `<thead><tr><th>销售</th><th class="num">首包比例</th><th class="num">Reorder 比例</th><th>结算币种</th><th class="num">签约费</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows || emptyRow(7)}</tbody>`;
 }
 function openStaffRule(rule) {
   const current = rule || {}, configured = new Set(state.staffRules.map(item => item.staff_id));
   const options = state.staffDirectory.filter(person => !configured.has(person.staff_id) || person.staff_id === current.staff_id)
     .map(person => `<option value="${esc(person.staff_id)}" ${person.staff_id === current.staff_id ? "selected" : ""}>${esc(person.name)}</option>`).join("");
-  const currencies = selected => ["EUR", "USD", selected].filter((value, index, array) => value && array.indexOf(value) === index).map(value => `<option ${value === selected ? "selected" : ""}>${esc(value)}</option>`).join("");
+  const currencies = selected => [...new Set(["EUR", "USD", "CNY", "SGD", "GBP", "CAD", "AUD", "CHF", "JPY", "HKD", selected])].map(value => `<option ${value === selected ? "selected" : ""}>${esc(value)}</option>`).join("");
   openDrawer(rule ? `${current.staff_name} · 编辑费率` : "新增人员费率", `<form id="staffRuleForm" class="form-grid">
     ${rule ? `<input name="staff_id" type="hidden" value="${esc(current.staff_id)}" />` : `<label class="span-2">CRM 销售<select name="staff_id" class="input" required><option value="">请选择</option>${options}</select></label>`}
     <label>首包佣金比例（%）<input name="starter_rate" class="input" type="number" min="0" max="100" step="0.01" value="${rule ? current.starter_rate * 100 : ""}" required /></label>
     <label>Reorder 比例（%）<input name="reorder_rate" class="input" type="number" min="0" max="100" step="0.01" value="${rule ? current.reorder_rate * 100 : ""}" required /></label>
     <label>新店签约费<input name="signing_fee" class="input" type="number" min="0" step="0.01" value="${rule ? current.signing_fee : 0}" required /></label>
-    <label>签约费币种<select name="signing_fee_currency" class="input">${currencies(current.signing_fee_currency || "EUR")}</select></label>
+    <label>佣金与签约费结算币种<select name="signing_fee_currency" class="input">${currencies(current.signing_fee_currency || "EUR")}</select></label>
     <label class="span-2">备注<textarea name="note" class="input">${esc(current.note || "")}</textarea></label>
     <div class="form-actions span-2"><button class="btn btn-primary" type="submit">保存</button><button class="btn" type="button" data-action="close-drawer">取消</button></div></form>`);
+}
+async function openMonthQuotes(period = state.period) {
+  const data = await api("/api/admin/month-end-quotes?" + qs({period}));
+  const rates = Object.entries(data.quotes).map(([currency, quote]) => `${currency} ${quote.rate}`).sort().join("\n");
+  openDrawer("月末中行折算价", `<form id="monthQuotesForm" class="form-grid">
+    <label>月份<input name="period" class="input" type="month" value="${esc(period)}" required /></label>
+    <label>牌价日期<input name="quote_date" class="input" type="date" value="${esc(data.quote_date)}" required /></label>
+    <p class="card-sub span-2">使用该月最后一个外汇交易工作日的中行折算价，按每 100 外币折人民币填写。每行填一组币种和折算价，例如 USD 670.8。</p>
+    <label class="span-2">折算价<textarea name="quotes" class="input" rows="8" required>${esc(rates)}</textarea></label>
+    <div class="form-actions span-2"><button class="btn btn-primary" type="submit">保存</button></div></form>`);
+  $("#monthQuotesForm [name=period]").addEventListener("change", event => {
+    if (event.target.value) guard(() => openMonthQuotes(event.target.value));
+  });
+}
+async function saveMonthQuotes(form) {
+  const data = Object.fromEntries(new FormData(form).entries());
+  const quotes = {};
+  for (const line of data.quotes.trim().split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const match = line.trim().match(/^([A-Z]{3})\s+(\d+(?:\.\d+)?)$/i);
+    if (!match || Object.hasOwn(quotes, match[1].toUpperCase())) throw new Error("每行填写一个币种及折算价，币种不可重复");
+    quotes[match[1].toUpperCase()] = Number(match[2]);
+  }
+  await api("/api/admin/month-end-quotes", {method: "POST", body: {...data, quotes}});
+  closeDrawer();
+  toast(`${data.period} 折算价已保存，等待该月重算`);
 }
 async function saveStaffRule(form) {
   const data = Object.fromEntries(new FormData(form).entries());
@@ -490,6 +527,7 @@ document.addEventListener("click", event => {
     if (action === "load-exceptions") { state.exceptionPage = 1; return loadExceptions(); }
     if (action === "export-period") return exportPeriod();
     if (action === "new-staff-rule") return openStaffRule();
+    if (action === "month-end-quotes") return openMonthQuotes();
     if (action === "edit-staff-rule") return openStaffRule(state.staffRules.find(rule => rule.staff_id === element.dataset.id));
     if (action === "staff-rule-history") return openStaffRuleHistory(element.dataset.id);
     if (action === "save-sku") return saveSku(Number(element.dataset.index));
@@ -504,6 +542,10 @@ document.addEventListener("click", event => {
   });
 });
 document.addEventListener("submit", event => {
+  if (event.target.id === "monthQuotesForm") {
+    event.preventDefault();
+    return guard(() => saveMonthQuotes(event.target));
+  }
   if (event.target.id === "accountForm") {
     event.preventDefault();
     return guard(() => saveAccountForm(event.target));

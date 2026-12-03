@@ -1,5 +1,5 @@
 // Shared commission policy for CI accruals and their refund adjustments.
-// Amounts remain in the original CI currency; no payment or FX conversion is applied.
+// Calculate the source amounts before the ledger converts them at the monthly rate.
 const round = (value, digits = 6) => Math.round((value + 1e-9) * 10 ** digits) / 10 ** digits;
 const invalidOrderTypes = new Set(["test_order", "after_sales_order", "cancelled", "canceled", "voided"]);
 

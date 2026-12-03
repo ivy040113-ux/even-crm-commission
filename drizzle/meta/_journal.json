@@ -64,6 +64,13 @@
       "when": 1795737600008,
       "tag": "0008_sales_staff_scope",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1795737600009,
+      "tag": "0009_month_end_fx",
+      "breakpoints": true
     }
   ]
 }

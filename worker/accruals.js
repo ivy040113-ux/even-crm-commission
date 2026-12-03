@@ -1,5 +1,6 @@
 import { chinaDate, condition, dateMs, monthCheck, monthFilter, number, reference, references } from "./crm.js";
 import { calculateCommissionTerms, isCommissionableLine, isValidCommissionOrder, orderKindFor, ruleAtOrderDate } from "./commission-engine.js";
+import { sourceEntry } from "./fx.js";
 import { checkStarterKit, KIT_POLICY, starterKitReviewApproved } from "./starter-kit.js";
 import { classify, orderRuleSnapshots, reviewsForOrders, round, rules, saveOrderRuleSnapshots } from "./rules.js";
 import { ciEntriesForOrders } from "./ledger.js";
@@ -73,7 +74,7 @@ export async function calculateAccruals(crm, db, input) {
     ciEntriesForOrders(db, sourceOrderIds),
   ]);
   const sourceOrders = byId(orderRows), customerRows = byId(initialStores);
-  const historical = new Map(priorEntries.filter(row => !row.issues.length && row.data.attribution === "ci_store").map(row => [row.ci_id, row]));
+  const historical = new Map(priorEntries.map(sourceEntry).filter(row => !row.issues.length && row.data.attribution === "ci_store").map(row => [row.ci_id, row]));
   const scoped = cis.filter(ci => {
     const order = sourceOrders.get(reference(ci.order));
     if (order && !isValidCommissionOrder(order)) return false;

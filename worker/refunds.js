@@ -1,6 +1,7 @@
 import { chinaDate, dateMs, monthCheck, monthFilter, number, reference, references } from "./crm.js";
 import { calculateAccruals } from "./accruals.js";
 import { isValidCommissionOrder } from "./commission-engine.js";
+import { sourceEntry } from "./fx.js";
 import { ciEntriesForOrders } from "./ledger.js";
 import { round, rules } from "./rules.js";
 import { KIT_POLICY } from "./starter-kit.js";
@@ -70,7 +71,7 @@ export async function calculateRefunds(crm, db, period, offset) {
   const [originalCIs, prior] = await Promise.all([
     crm.related("commercial_invoice", "order", requestedOrders), ciEntriesForOrders(db, requestedOrders),
   ]);
-  const historical = new Map(prior.filter(row => !row.issues.length && row.data.attribution === "ci_store")
+  const historical = new Map(prior.map(sourceEntry).filter(row => !row.issues.length && row.data.attribution === "ci_store")
     .map(row => [row.ci_id, row]));
   const entries = (await calculateAccruals(crm, db, originalCIs)).map(row => {
     const saved = historical.get(row.ci_id);
@@ -108,7 +109,7 @@ export async function calculateRefunds(crm, db, period, offset) {
     if (!candidate) { emit(issue); continue; }
     const {entry, line} = candidate;
     if (!line.included) continue;
-    if (String(note.currency_code || "").toUpperCase() !== entry.currency) { emit("退款币种与原 CI 不一致"); continue; }
+    if (String(note.currency_code || "").trim().toUpperCase() !== entry.currency) { emit("退款币种与原 CI 不一致"); continue; }
 
     const previous = allocations.get(line.ci_item_id) || {amount: 0, quantity: 0};
     const amount = number(detail.refund_amount), quantity = number(detail.qty);
@@ -121,7 +122,7 @@ export async function calculateRefunds(crm, db, period, offset) {
     Object.assign(row, {
       commission_id: entry.commission_id, ci_id: entry.ci_id, ci_no: entry.ci_no, staff_id: entry.staff_id,
       staff_name: entry.staff_name, order_kind: entry.order_kind, currency: entry.currency, rate: entry.rate,
-      base_amount: -applied, commission_amount: -round(applied * entry.rate), signing_fee: 0, rule_version: entry.rule_version,
+      base_amount: -applied, commission_amount: -round(applied * entry.rate), signing_fee: 0, signing_currency: entry.signing_currency, rule_version: entry.rule_version,
       data: {...row.data, store_name: entry.data.store_name, match_method: method,
         ratio: line.amount > 0 ? applied / line.amount : quantity / line.qty, original_ci_entry_id: entry.entry_id,
         original_order_line_id: line.order_line_id, original_ci_item_id: line.ci_item_id, original_sku: line.sku,
