@@ -478,6 +478,72 @@ test("InvoiceInfo 发票月计提、历史费率、退款冲减和四页交付�
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test("发票缺门店或销售时按原订单补查，冲突和多选保留复核", async t => {
+  t.mock.method(Date, "now", () => ms(11, 25));
+  const example = fixture();
+  example.customer.push({_id: "no-consultant", client_name: "订单门店"});
+  example.order.push({_id: "earlier-order", customer: ref("no-consultant"), order_type: "option_regular", created_time: ms(10, 1)});
+  const addInvoice = (id, orderStore, invoiceStore, name, lookup, sales) => {
+    example.order.push({_id: id, name, customer: ref(orderStore), order_type: "option_regular", created_time: ms(11, 20)});
+    example.commercial_invoice.push({_id: `ci-${id}`, ci_no: `CI-${id}`, order: lookup, customer: invoiceStore, type: "order",
+      status: "pending", currency: "USD", invoice_date: ms(11, 21), subtotal_amount: sales.length * 100});
+    for (const [index, seller] of sales.entries()) {
+      const line = `${id}-${index}`;
+      example.order_details.push({_id: line, order: ref(id), lineitem_sku: "S200M1XNAH", lineitem_quantity: 1, sales_consultant: seller});
+      example.commercial_invoice_item.push({_id: line, commercial_invoice: ref(`ci-${id}`), order_detail: ref(line),
+        fulfillment_line: ref(line), quantity: 1, amount: 100});
+      example.order_fulfillment_line.push({_id: line, commercial_invoice: ref(`ci-${id}`), order: ref(id), order_detail: ref(line),
+        status: "successful", fulfilled_quantity: 1, fulfilled_at: ms(11, 21)});
+    }
+  };
+  addInvoice("fallback-id", "c1", null, "SO-ID", ref("fallback-id"), [null]);
+  addInvoice("fallback-number", "c1", null, "SO-NUMBER", "SO-NUMBER", [null]);
+  addInvoice("fallback-sales", "no-consultant", ref("no-consultant"), "SO-SALES", ref("fallback-sales"), [ref("s1"), ref("s1")]);
+  addInvoice("fallback-conflict", "c1", ref("no-consultant"), "SO-CONFLICT", ref("fallback-conflict"), [ref("s1")]);
+  addInvoice("fallback-ambiguous", "no-consultant", ref("no-consultant"), "SO-AMBIGUOUS", ref("fallback-ambiguous"), [ref("s1"), ref("s2")]);
+  addInvoice("fallback-missing", "no-consultant", ref("no-consultant"), "SO-MISSING", ref("fallback-missing"), [ref("s1"), null]);
+  addInvoice("fallback-duplicate", "c1", null, "SO-DUPLICATE", {name: "SO-DUPLICATE"}, [null]);
+  example.order.push({_id: "other-duplicate", name: "SO-DUPLICATE", customer: ref("c1"), order_type: "option_regular", created_time: ms(11, 20)});
+
+  const env = {...accountEnvironment(), CRM_CLIENT_ID: "only-test-id", CRM_CLIENT_SECRET: "only-test-secret", CRM_NAMESPACE: "package_fallback__c"};
+  t.mock.method(globalThis, "fetch", dummyFetch(example));
+  const session = await signIn(env, ownerEmail, ownerPassword);
+  const Cookie = session.headers.get("Set-Cookie").split(";")[0];
+  const call = async (path, body) => {
+    const response = await worker.fetch(new Request(origin + path, {method: body ? "POST" : "GET", headers: {Cookie, Origin: origin},
+      body: body ? JSON.stringify(body) : undefined}), env);
+    const data = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(data));
+    return data;
+  };
+  await call("/api/finance/rules/staff", {staff_id: "s1", starter_rate: .1, reorder_rate: .1, signing_fee: 0, signing_fee_currency: "USD"});
+  let progress;
+  for (let pass = 0; pass < 5; pass++) {
+    progress = await call("/api/finance/refresh", {period: "2026-11"});
+    if (!progress.stale) break;
+  }
+  assert.equal(progress.stale, false);
+  const {items} = await call("/api/finance/accruals?period=2026-11&q=CI-fallback");
+  const get = id => items.find(row => row.ci_id === `ci-fallback-${id}`);
+  for (const id of ["id", "number"]) {
+    const row = get(id);
+    assert.equal(row.order_id, `fallback-${id}`);
+    assert.equal(row.staff_id, "s1");
+    assert.equal(row.data.store_id, "c1");
+    assert.equal(row.data.attribution, "order_customer");
+    assert.equal(row.commission_amount, 10);
+    assert.deepEqual(row.issues, []);
+  }
+  assert.equal(get("sales").data.attribution, "order_lines");
+  assert.equal(get("sales").commission_amount, 20);
+  assert.match(get("conflict").issues.join(), /CI 门店与原订单门店不一致/);
+  assert.match(get("duplicate").issues.join(), /缺有效原订单/);
+  for (const id of ["conflict", "duplicate", "ambiguous", "missing"]) {
+    assert.equal(get(id).staff_id, "unassigned");
+    assert.equal(get(id).commission_amount, null);
+  }
+});
+
 test("两种首包套餐均允许英法折页任选一件，旧复核按相同订单数量保留", () => {
   const config = starterKitTemplates();
   assert.deepEqual(config.brochure, {skus: ["30510131", "30510134"], quantity: 1});
