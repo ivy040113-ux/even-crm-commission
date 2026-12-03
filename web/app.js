@@ -80,8 +80,8 @@ function setStatus(selector, refreshed) {
     : refreshed?.preview ? "阶段结果，整月数据仍在更新" : "";
   if (refreshed?.settlement_stale) element.textContent = refreshed.ready ? "结算币种重算中 · 下方为上次保存结果"
     : refreshed.preview ? "正在重算 · 当前为已读取的结算数据" : "正在按 EUR / USD 重算";
-  if (refreshed?.invoice_scope_stale) element.textContent = refreshed.ready ? "正在按 InvoiceInfo 发票日期重算 · 下方为上次保存结果"
-    : refreshed.preview ? "正在按 InvoiceInfo 发票日期重算 · 当前为阶段结果" : "正在按 InvoiceInfo 发票日期重算";
+  if (refreshed?.invoice_scope_stale) element.textContent = refreshed.ready ? "正在按最新计佣规则重算 · 下方为上次保存结果"
+    : refreshed.preview ? "正在按最新计佣规则重算 · 当前为阶段结果" : "正在按最新计佣规则重算";
   element.hidden = !element.textContent;
 }
 

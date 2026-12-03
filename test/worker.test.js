@@ -129,6 +129,9 @@ function fixture() {
     {_id: "other-line", order: ref("other"), lineitem_sku: "S200M1XNAH", lineitem_quantity: 1},
     {_id: "multi-1", order: ref("multi"), lineitem_sku: "S200M1XNAH", lineitem_title: "已归属商品", lineitem_quantity: 1, sales_consultant: ref("s1")},
     {_id: "multi-2", order: ref("multi"), lineitem_sku: "B210M17XXX", lineitem_title: "缺销售商品", lineitem_quantity: 1, sales_consultant: null},
+    {_id: "first-prism", order: ref("first"), lineitem_title: "Prism", lineitem_quantity: 1},
+    {_id: "reorder-prism", order: ref("reorder"), lineitem_title: "Lens Prism", lineitem_quantity: 1},
+    {_id: "numeric-prism", order: ref("reorder"), lineitem_sku: "88801234", lineitem_title: "Prism", lineitem_quantity: 1},
   );
   const addCI = (id, order, created, invoiceDate, lines) => {
     data.commercial_invoice.push({_id: id, ci_no: id.toUpperCase(), order: ref(order), customer: ref("c1"), type: "order", status: "pending", currency: "USD", _createdAt: created, invoice_date: invoiceDate,
@@ -142,9 +145,18 @@ function fixture() {
     });
   };
   const kitLines = data.order_details.filter(line => line.order._id === "first"), firstFrame = kitLines.find(line => line.lineitem_sku === "S200M1XNAH");
-  addCI("ci-first-1", "first", ms(10, 31), ms(11, 5), [{orderLine: firstFrame._id, qty: 1, amount: 100}]);
-  addCI("ci-first-2", "first", ms(11, 8), ms(11, 8), kitLines.filter(line => line._id !== firstFrame._id).map(line => ({orderLine: line._id, qty: line.lineitem_quantity, amount: 10})));
-  addCI("ci-reorder", "reorder", ms(11, 10), ms(11, 10), [{orderLine: "re-line-1", amount: 289.75}, {orderLine: "re-line-2", amount: 100.70}]);
+  addCI("ci-first-1", "first", ms(10, 31), ms(11, 5), [{orderLine: firstFrame._id, qty: 1, amount: 100}, {orderLine: "first-prism", amount: 25}]);
+  addCI("ci-first-2", "first", ms(11, 8), ms(11, 8), kitLines.filter(line => line._id !== firstFrame._id && line._id !== "first-prism").map(line => ({orderLine: line._id, qty: line.lineitem_quantity, amount: 10})));
+  addCI("ci-prism-only", "first", ms(11, 7), ms(11, 7), [{orderLine: "first-prism", amount: 25}]);
+  addCI("ci-reorder", "reorder", ms(11, 10), ms(11, 10), [{orderLine: "re-line-1", amount: 289.75}, {orderLine: "re-line-2", amount: 100.70}, {orderLine: "reorder-prism", amount: 30}, {orderLine: "numeric-prism", amount: 40}]);
+  data.commercial_invoice_item.find(line => line._id === "ci-reorder-item-2").amount = null;
+  for (const id of ["ci-first-1-item-1", "ci-prism-only-item-0", "ci-reorder-item-2"]) {
+    data.commercial_invoice_item.find(line => line._id === id).fulfillment_line = null;
+  }
+  data.refund_details.push(
+    {_id: "rd-prism-title", lookup_1e244ada11f: ref("cn1"), description: "Lens Prism", qty: 1, refund_amount: 30},
+    {_id: "rd-prism-sku", order_no: ref("reorder"), lookup_1e244ada11f: ref("cn1"), sku: "88801234", qty: 1, refund_amount: 40},
+  );
   addCI("ci-missing-staff", "missing-staff", ms(11, 11), ms(11, 11), [{orderLine: "re-line-3", amount: 80}]);
   addCI("ci-multi", "multi", ms(11, 13), ms(11, 13), [{orderLine: "multi-1", amount: 50}, {orderLine: "multi-2", amount: 70}]);
   addCI("ci-ce", "ce", ms(11, 12), ms(11, 12), [{orderLine: "ce-line", amount: 60}]);
@@ -339,10 +351,15 @@ test("InvoiceInfo 发票月计提、历史费率、退款冲减和四页交付�
     assert.equal(first1.data.fx.original_currency, "USD");
     assert.equal(first1.data.fx.quote_date, "2026-11-30");
     assert.equal(first1.signing_fee, 500);
+    assert.deepEqual(first1.issues, []);
+    assert.equal(first1.data.lines.find(line => line.title === "Prism")?.included, false);
     assert.equal(first1.data.kit_policy, KIT_POLICY);
     assert.equal(first2.signing_fee, 0);
     assert.ok(first2.commission_amount > 0, "使用不同发货行的第二张首包发票只计商品佣金");
     assert.equal(reorder.commission_amount, converted(39.045));
+    assert.deepEqual(reorder.issues, []);
+    assert.ok(!november.items.some(row => row.ci_id === "ci-prism-only"));
+    assert.equal((await get("/api/finance/exceptions?period=2026-11&q=CI-PRISM-ONLY")).total, 0);
     assert.equal(missingStaff.commission_amount, null);
     assert.ok(missingStaff.issues.includes("CI 门店的销售归属缺失或不唯一"));
     const multi = november.items.find(row => row.ci_id === "ci-multi");
@@ -404,6 +421,7 @@ test("InvoiceInfo 发票月计提、历史费率、退款冲减和四页交付�
     assert.equal((await get("/api/finance/status?period=2026-12")).settlement_stale, true);
     await refresh("2026-12");
     const december = await get("/api/finance/accruals?period=2026-12&type=ignored&kind=refund");
+    assert.ok(!december.items.some(row => row.source_id.startsWith("rd-prism-")));
     const refund = december.items.find(row => row.source_id === "rd1"), unmatched = december.items.find(row => row.source_id === "rd2");
     assert.equal(refund.commission_amount, -8.81125);
     assert.equal(refund.data.fx.original_currency, "USD");

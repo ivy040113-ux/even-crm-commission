@@ -1,5 +1,5 @@
 import { chinaDate, condition, dateMs, invoiceInfoObject, monthFilter, number, reference, references } from "./crm.js";
-import { calculateCommissionTerms, isCommissionableLine, isValidCommissionOrder, orderKindFor, ruleAtOrderDate } from "./commission-engine.js";
+import { calculateCommissionTerms, isCommissionableLine, isPrismProduct, isValidCommissionOrder, orderKindFor, ruleAtOrderDate } from "./commission-engine.js";
 import { sourceEntry } from "./fx.js";
 import { checkStarterKit, KIT_POLICY, starterKitReviewApproved } from "./starter-kit.js";
 import { classify, orderRuleSnapshots, reviewsForOrders, round, rules, saveOrderRuleSnapshots } from "./rules.js";
@@ -35,12 +35,13 @@ function shipmentLines(ci, items, originals, shipments, rule, orderKind) {
     const shippedOrder = reference(fulfillment?.order), shippedOrderLine = reference(fulfillment?.order_detail);
     const shipped = number(fulfillment?.fulfilled_quantity);
     const sku = skuOf(original), product = classify(sku, rule);
-    const included = isCommissionableLine(orderKind, sku, product);
+    const prism = isPrismProduct(sku, original?.lineitem_title);
+    const included = !prism && isCommissionableLine(orderKind, sku, product);
     return {
       ci_item_id: reference(item._id), order_line_id: reference(item.order_detail), fulfillment_line_id: reference(item.fulfillment_line),
       sku, title: original?.lineitem_title, qty: number(item.quantity), order_qty: number(original?.lineitem_quantity), amount: number(item.amount),
       price: number(item.unit_price), discount: number(item.discount), shipped_at: dateMs(fulfillment?.fulfilled_at),
-      included, reason: included ? (orderKind === "first" ? "首包计佣商品" : "Reorder 商品净额")
+      included, prism, reason: prism ? "Prism 不计佣" : included ? (orderKind === "first" ? "首包计佣商品" : "Reorder 商品净额")
         : !sku || (orderKind === "first" && !product) ? "SKU 待核对" : "该商品不计佣",
       linked: !!original && reference(original.order) === reference(ci.order), known: !!product,
       shipmentConflict: !!(owner && owner !== reference(ci._id))
@@ -50,21 +51,24 @@ function shipmentLines(ci, items, originals, shipments, rule, orderKind) {
       verifiedShipment: !!owner && shipped > 0 && (!fulfillment.status || fulfillment.status === "successful"),
     };
   });
+  const checked = rows.filter(line => !line.prism);
   const issues = [];
   if (!rows.length) issues.push("CI 缺少商品明细");
-  if (rows.some(line => !line.linked || !line.sku)) issues.push("商品明细缺原订单行或 SKU");
-  if (rows.some(line => !line.ci_item_id || !(line.qty > 0) || line.amount === null || line.amount < 0)) issues.push("发货数量或折后金额待核对");
-  if (rows.some(line => line.shipmentConflict)) issues.push("发货行的归属或数量与 CI 不符");
-  if (rows.some(line => !line.shipped_at || !line.verifiedShipment)) issues.push("CI 商品尚未发货或发货记录不完整");
-  const keys = rows.map(line => line.fulfillment_line_id).filter(Boolean);
+  if (checked.some(line => !line.linked || !line.sku)) issues.push("商品明细缺原订单行或 SKU");
+  if (checked.some(line => !line.ci_item_id || !(line.qty > 0) || line.amount === null || line.amount < 0)) issues.push("发货数量或折后金额待核对");
+  if (checked.some(line => line.shipmentConflict)) issues.push("发货行的归属或数量与 CI 不符");
+  if (checked.some(line => !line.shipped_at || !line.verifiedShipment)) issues.push("CI 商品尚未发货或发货记录不完整");
+  const keys = checked.map(line => line.fulfillment_line_id).filter(Boolean);
   if (new Set(keys).size !== keys.length) issues.push("CI 有重复发货行");
-  if (orderKind === "first" && rows.some(line => !line.known && line.sku)) issues.push("存在未归类 SKU");
+  if (orderKind === "first" && checked.some(line => !line.known && line.sku)) issues.push("存在未归类 SKU");
   const subtotal = number(ci.subtotal_amount);
-  if (rows.length && (subtotal === null || Math.abs(round(rows.reduce((sum, row) => sum + (row.amount ?? 0), 0)) - subtotal) > .02)) {
+  // The invoice subtotal includes Prism. It is comparable only when those amounts are available.
+  const comparable = !rows.some(line => line.prism && (line.amount === null || line.amount < 0));
+  if (checked.length && (subtotal === null || (comparable && Math.abs(round(rows.reduce((sum, row) => sum + (row.amount ?? 0), 0)) - subtotal) > .02))) {
     issues.push("CI 明细金额与商品小计不符");
   }
-  const shipmentDates = rows.map(line => line.shipped_at).filter(Boolean);
-  return {rows, issues, shippedAt: shipmentDates.length ? Math.max(...shipmentDates) : null};
+  const shipmentDates = checked.map(line => line.shipped_at).filter(Boolean);
+  return {rows, issues, prismOnly: rows.length > 0 && !checked.length, shippedAt: shipmentDates.length ? Math.max(...shipmentDates) : null};
 }
 
 export async function calculateAccruals(crm, db, input) {
@@ -136,6 +140,7 @@ export async function calculateAccruals(crm, db, input) {
     const orderKind = order && firstId ? orderKindFor(orderId, firstId) : null;
     const currency = String(ci.currency || "").trim().toUpperCase();
     const shipment = shipmentLines(ci, itemsByCI.get(ciId) || [], originalLines, fulfillments, rule, orderKind);
+    if (shipment.prismOnly) continue;
     const issues = [...shipment.issues];
     if (!order || !orderDate) issues.push("缺有效原订单或订单资料");
     else if (!firstId) issues.push("首包归属待核对");
@@ -165,7 +170,7 @@ export async function calculateAccruals(crm, db, input) {
       commission_rule: blocked || historicalRule ? null : selectedRule,
       data: {attribution: "ci_store", invoice_date: invoiceDate, source_created_at: dateMs(ci._createdAt), store_name: existing?.data.store_name || store?.client_name || "", store_id: storeIds[0],
         shipped_at: shipment.shippedAt, kit_check: kitCheck, kit_policy: orderKind === "first" ? KIT_POLICY : null, signing_amount: selectedRule?.signing_fee || 0,
-        lines: shipment.rows.map(({linked, known, verifiedShipment, shipmentConflict, ...line}) => line)},
+        lines: shipment.rows.map(({prism, linked, known, verifiedShipment, shipmentConflict, ...line}) => line)},
     });
   }
 

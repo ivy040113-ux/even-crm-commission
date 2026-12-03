@@ -18,6 +18,11 @@ export function ruleAtOrderDate(staffRule, orderDate) {
   return versions.findLast(version => version.effective_at === null || version.effective_at <= orderDate);
 }
 
+export function isPrismProduct(sku, title) {
+  const normalize = value => String(value ?? "").normalize("NFKC").trim().replaceAll("_", " ");
+  return /\bPRISM(?:S\b|\b|\d)/i.test(normalize(sku)) || /\bPRISMS?\b/i.test(normalize(title));
+}
+
 export function isCommissionableLine(orderKind, sku, rule) {
   const normalized = String(sku || "").trim().toUpperCase();
   if (!normalized || ["SHIPPING", "VAT", "TAX"].includes(normalized)) return false;

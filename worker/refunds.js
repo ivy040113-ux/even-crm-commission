@@ -1,6 +1,6 @@
 import { chinaDate, dateMs, invoiceInfoObject, monthCheck, monthFilter, number, reference, references } from "./crm.js";
 import { calculateAccruals } from "./accruals.js";
-import { isValidCommissionOrder } from "./commission-engine.js";
+import { isPrismProduct, isValidCommissionOrder } from "./commission-engine.js";
 import { round, rules } from "./rules.js";
 import { KIT_POLICY } from "./starter-kit.js";
 
@@ -58,12 +58,21 @@ export async function calculateRefunds(crm, db, period, offset) {
     const orderId = reference(detail.order_no);
     return selected.has(orderId) || (!orderId && offset === 0);
   });
-  const [orders, afterSales, allDetails, rule] = await Promise.all([
+  const [orders, afterSales, allDetails, orderLines, rule] = await Promise.all([
     crm.related("order", "_id", requestedOrders, {lookup: false}),
     crm.related("after_sales_order", "order", requestedOrders),
-    crm.related("refund_details", "order_no", requestedOrders), rules(crm, db),
+    crm.related("refund_details", "order_no", requestedOrders),
+    crm.related("order_details", "order", requestedOrders), rules(crm, db),
   ]);
   const orderMap = byId(orders);
+  const productsByOrder = new Map();
+  for (const line of orderLines) {
+    const orderId = reference(line.order), sku = skuKey(line.lineitem_sku);
+    if (!sku) continue;
+    if (!productsByOrder.has(orderId)) productsByOrder.set(orderId, new Map());
+    const products = productsByOrder.get(orderId);
+    products.set(sku, (products.get(sku) ?? true) && isPrismProduct(sku, line.lineitem_title));
+  }
   const refundsConfirmed = new Set(afterSales.filter(row => row.refund_status === "refunded").map(row => reference(row.order)));
   const details = [...byId([...allDetails, ...selectedDetails]).values()];
   const originalInvoices = await crm.related(invoiceInfoObject, "order", requestedOrders);
@@ -82,8 +91,12 @@ export async function calculateRefunds(crm, db, period, offset) {
     .sort((a, b) => a.occurredAt - b.occurredAt || reference(a.detail._id).localeCompare(reference(b.detail._id)));
   for (const {detail, note, occurredAt} of stamped) {
     const sku = skuKey(detail.sku);
-    if (excludedSKUs.has(sku)) continue;
+    if (excludedSKUs.has(sku) || isPrismProduct(sku, detail.description)) continue;
     const orderId = reference(detail.order_no), order = orderMap.get(orderId), noteOrders = references(note.order_no);
+    const products = productsByOrder.get(orderId);
+    const matchedProducts = [sku, ...(rule.refundAliases[sku] || []).map(skuKey)].map(key => products?.get(key))
+      .filter(value => value !== undefined);
+    if (matchedProducts.length && matchedProducts.every(Boolean)) continue;
     if (order && !isValidCommissionOrder(order)) continue;
     const month = chinaDate(occurredAt).slice(0, 7), currentMonth = month === period;
     const lines = (linesByOrder.get(orderId) || []).filter(({entry}) => entry.occurred_at <= occurredAt && entry.data.shipped_at <= occurredAt);
