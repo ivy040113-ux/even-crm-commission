@@ -9,6 +9,7 @@ import { monthQuotes, saveMonthQuotes } from "./fx.js";
 import { KIT_POLICY, starterKitTemplates } from "./starter-kit.js";
 import { accrualWorkbook } from "./excel.js";
 import { listAccounts, login, logout, saveAccount, sessionAccount, sessionCookie, systemEvent } from "./accounts.js";
+import { financeMcp } from "./finance-mcp.js";
 
 const response = (data, status = 200, headers = {}) => Response.json(data, {status, headers: {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", ...headers}});
 const page = url => Math.max(1, Math.min(10000, Number.parseInt(url.searchParams.get("page"), 10) || 1));
@@ -53,6 +54,7 @@ async function readiness(env) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname, method = request.method;
+    if (path === "/mcp") return financeMcp(request, env);
     if (method === "GET" && path === "/healthz") return readiness(env);
     if (method === "GET" && path === "/") {
       try {

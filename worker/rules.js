@@ -76,11 +76,21 @@ async function configuredStaff(db) {
   return result;
 }
 
+export async function refundSkuAliases(db) {
+  const overrides = await all(db, "SELECT data FROM rule WHERE kind='refund_alias'");
+  const aliases = Object.fromEntries(Object.entries(seeds.refund_aliases || {}).map(([key, values]) => [key, [...values]]));
+  for (const row of overrides) {
+    const value = readJson(row.data);
+    aliases[value.refund_sku] = [value.crm_sku];
+  }
+  return aliases;
+}
+
 export async function rules(crm, db) {
-  const [staff, configured, skuOverrides, aliasOverrides, audits] = await Promise.all([
+  const [staff, configured, skuOverrides, refundAliases, audits] = await Promise.all([
     crmStaff(crm), configuredStaff(db),
     all(db, "SELECT data FROM rule WHERE kind='sku'"),
-    all(db, "SELECT data FROM rule WHERE kind='refund_alias'"),
+    refundSkuAliases(db),
     all(db, "SELECT id,entity_id,actor,detail,created_at FROM audit WHERE entity_type='staff' AND action='save' ORDER BY id"),
   ]);
   const auditMap = new Map();
@@ -97,11 +107,6 @@ export async function rules(crm, db) {
     ...rule, versions: staffTimeline(rule, auditMap.get(rule.staff_id) || []).versions,
   }]));
   const skus = skuRows(skuOverrides.map(row => readJson(row.data)));
-  const refundAliases = Object.fromEntries(Object.entries(seeds.refund_aliases || {}).map(([key, values]) => [key, [...values]]));
-  for (const row of aliasOverrides) {
-    const value = readJson(row.data);
-    refundAliases[value.refund_sku] = [value.crm_sku];
-  }
   return {
     staff, staffRules, staffVersions, skus, refundAliases,
     exact: new Map(skus.filter(row => row.match_type === "exact").map(row => [row.sku_key, row])),

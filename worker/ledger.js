@@ -155,8 +155,9 @@ export async function entriesForPeriod(db, period) {
   return (await all(db, `SELECT * FROM ${visible} WHERE period=? AND provisional=0 ORDER BY occurred_at,entry_id`, period)).map(parseEntry);
 }
 
-export async function ciEntriesForOrders(db, orderIds) {
+export async function ciEntriesForOrders(db, orderIds, {savedOnly = false} = {}) {
   if (!orderIds.length) return [];
-  return (await all(db, `SELECT * FROM ${table} WHERE entry_kind='ci'
+  const source = savedOnly ? visible : table;
+  return (await all(db, `SELECT * FROM ${source} WHERE entry_kind='ci' ${savedOnly ? "AND provisional=0" : ""}
     AND order_id IN (SELECT value FROM json_each(?)) ORDER BY occurred_at,entry_id`, JSON.stringify([...new Set(orderIds)]))).map(parseEntry);
 }

@@ -423,6 +423,20 @@ test("InvoiceInfo 发票月计提、历史费率、退款冲减和四页交付�
     const december = await get("/api/finance/accruals?period=2026-12&type=ignored&kind=refund");
     assert.ok(!december.items.some(row => row.source_id.startsWith("rd-prism-")));
     const refund = december.items.find(row => row.source_id === "rd1"), unmatched = december.items.find(row => row.source_id === "rd2");
+    const mcp = (credit_note_no, email) => worker.fetch(new Request(origin + "/mcp", {
+      method: "POST", headers: email ? {"oai-authenticated-user-id": "test-user", "oai-authenticated-user-email": email} : {},
+      body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: {name: "lookup_credit_note", arguments: {credit_note_no}}}),
+    }), env);
+    assert.equal((await mcp("CN-USED")).status, 401);
+    assert.equal((await mcp("CN-USED", "outsider@example.test")).status, 403);
+    const matchedCredit = (await (await mcp("CN-USED", ownerEmail)).json()).result.structuredContent;
+    assert.equal(matchedCredit.credit_note.status, "used");
+    assert.equal(matchedCredit.match_status, "matched");
+    assert.equal(matchedCredit.refund_details[0].match.commission_id, refund.commission_id);
+    const unmatchedCredit = (await (await mcp("CN-NO-CI", ownerEmail)).json()).result.structuredContent;
+    assert.equal(unmatchedCredit.match_status, "unmatched");
+    assert.equal((await (await mcp("CN-ABSENT", ownerEmail)).json()).result.structuredContent.status, "not_found");
     assert.equal(refund.commission_amount, -8.81125);
     assert.equal(refund.data.fx.original_currency, "USD");
     assert.equal(refund.data.fx.quote_date, "2026-12-31");

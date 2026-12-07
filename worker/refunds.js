@@ -11,7 +11,7 @@ const byId = rows => new Map(rows.map(row => [reference(row._id), row]));
 const ids = values => [...new Set(values.filter(Boolean))];
 const tolerance = .02;
 
-function matchRefund(detail, lines, aliases) {
+export function matchRefund(detail, lines, aliases) {
   if (!lines.length) return {issue: "未找到有效原 CI 商品计提"};
   const sku = skuKey(detail.sku), targets = new Set([sku, ...(aliases[sku] || []).map(skuKey)].filter(Boolean));
   const amount = number(detail.refund_amount), quantity = number(detail.qty);
