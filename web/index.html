@@ -53,14 +53,33 @@
       </section>
 
       <section class="tab-panel" data-panel="accruals">
+        <div class="rule-tabs accrual-tabs" role="group" aria-label="计提视图">
+          <button type="button" class="active" data-accrual-view="entries" aria-pressed="true">计提台账</button>
+          <button type="button" data-accrual-view="refunds" aria-pressed="false">退款与冲减</button>
+        </div>
+        <div data-accrual-content="entries">
         <div class="card"><div class="card-head"><div><h2>发票佣金计提 <span id="accrualCount" class="count"></span></h2></div><button class="btn btn-primary" data-action="export-period">导出 Excel</button></div>
           <div class="filters"><select id="accrualStaff" class="input" aria-label="销售"><option value="">全部销售</option></select>
             <select id="accrualKind" class="input" aria-label="记录类型"><option value="">全部记录</option><option value="ci">CI 发货计提</option><option value="refund">退款与签约费冲回</option></select>
             <select id="accrualState" class="input" aria-label="计提状态"><option value="">全部状态</option><option value="accrued">已计提／已冲减</option><option value="review">待复核</option></select>
-            <input id="accrualSearch" class="input search-input" placeholder="CI 号 / 订单号" aria-label="CI 号或订单号" /><button class="btn" data-action="load-accruals">查询</button>
+            <input id="accrualSearch" class="input search-input" placeholder="CI 号 / 订单号 / 信用单号" aria-label="CI 号、订单号或信用单号" /><button class="btn" data-action="load-accruals">查询</button>
             <span id="accrualFreshness" class="filter-result"></span></div>
           <div class="table-wrap"><table id="accrualsTable"></table></div>
           <div class="card-foot"><span id="accrualPage" class="muted"></span><div class="pager"><button class="btn btn-mini" data-action="accruals-prev">上一页</button><button class="btn btn-mini" data-action="accruals-next">下一页</button></div></div></div>
+        </div>
+        <div class="card hidden" data-accrual-content="refunds">
+          <div class="card-head"><h2>退款与冲减 <span id="refundCount" class="count"></span></h2></div>
+          <p class="card-sub">按所选冲减月份展示已保存的佣金台账。信用单在飞书存在，但尚未进入该月台账时，可通过 MCP 按单号查询。</p>
+          <form class="filters" id="refundSearchForm">
+            <input id="refundSearch" class="input search-input" maxlength="128" placeholder="输入信用单号" aria-label="信用单号" />
+            <button class="btn" type="submit">查询</button><span id="refundFreshness" class="filter-result" aria-live="polite"></span>
+          </form>
+          <div class="table-wrap"><table id="refundTable"></table></div>
+          <div class="card-foot"><span id="refundPage" class="muted"></span><div class="pager">
+            <button class="btn btn-mini" data-action="refunds-prev" disabled>上一页</button>
+            <button class="btn btn-mini" data-action="refunds-next" disabled>下一页</button>
+          </div></div>
+        </div>
       </section>
 
       <section class="tab-panel" data-panel="exceptions">

@@ -51,6 +51,7 @@ test("系统账号登录、后台鉴权、权限限制及账号停用", async ()
   const guestApi = await worker.fetch(new Request(origin + "/api/finance/overview",
     {headers: {"oai-authenticated-user-id": "old-sites-identity"}}), env);
   assert.equal(guestApi.status, 401);
+    assert.equal((await worker.fetch(new Request(origin + "/api/finance/credit-notes"), env)).status, 401);
   assert.equal((await signIn(env, ownerEmail, "not-the-right-password")).status, 401);
   const admin = await signIn(env, ownerEmail, ownerPassword);
   assert.equal(admin.status, 200);
@@ -269,6 +270,7 @@ test("InvoiceInfo 发票月计提、历史费率、退款冲减和四页交付�
     const htmlResponse = await worker.fetch(new Request("https://unit.invalid/", {headers: {Cookie: cookie}}), env);
     const html = await htmlResponse.text();
     assert.match(htmlResponse.headers.get("Content-Security-Policy"), /object-src 'none'/);
+    assert.match(html, /data-accrual-view="refunds"[^>]*>退款与冲减/);
     for (const label of ["总览", "发票佣金计提", "异常中心", "销售与 SKU 规则"]) assert.match(html, new RegExp(label));
     assert.match(html, /id="btnRefresh"[^>]*>.*刷新数据<\/button>/);
     assert.doesNotMatch(html, /data-tab="settlements"|data-tab="orders"|汇率管理/);
@@ -410,6 +412,10 @@ test("InvoiceInfo 发票月计提、历史费率、退款冲减和四页交付�
     const pending = await get("/api/finance/accruals?period=2026-12&kind=refund");
     assert.equal(pending.items.find(row => row.source_id === "rd1").commission_amount, null);
     assert.ok(pending.items.find(row => row.source_id === "rd1").issues.includes("待月末汇率"));
+    const pendingNote = (await get("/api/finance/credit-notes?period=2026-12&q=CN-USED")).items[0];
+    assert.equal(pendingNote.lines[0].matched, true);
+    assert.equal(pendingNote.lines[0].settled, false);
+    assert.equal(pendingNote.lines[0].fx_issue, "待月末汇率");
     now = ms(12, 31) + 86_400_000;
     await authenticate();
     const missingQuotes = await refresh("2026-12");
@@ -423,6 +429,17 @@ test("InvoiceInfo 发票月计提、历史费率、退款冲减和四页交付�
     const december = await get("/api/finance/accruals?period=2026-12&type=ignored&kind=refund");
     assert.ok(!december.items.some(row => row.source_id.startsWith("rd-prism-")));
     const refund = december.items.find(row => row.source_id === "rd1"), unmatched = december.items.find(row => row.source_id === "rd2");
+    const notes = await get("/api/finance/credit-notes?period=2026-12");
+    const usedNote = notes.items.find(note => note.credit_note_no === "CN-USED");
+    assert.equal(usedNote.period, "2026-12");
+    assert.equal(usedNote.lines[0].original_accrual_period, "2026-11");
+    assert.equal(usedNote.lines[0].matched, true);
+    assert.equal(usedNote.lines[0].settled, true);
+    assert.equal(usedNote.lines[0].amount, refund.commission_amount);
+    assert.equal(notes.items.find(note => note.credit_note_no === "CN-NO-CI").lines[0].matched, false);
+    const searchedNotes = await get("/api/finance/credit-notes?period=2026-12&q=cn-used");
+    assert.equal(searchedNotes.total, 1);
+    assert.deepEqual(searchedNotes.items, [usedNote]);
     const mcp = (credit_note_no, email) => worker.fetch(new Request(origin + "/mcp", {
       method: "POST", headers: email ? {"oai-authenticated-user-id": "test-user", "oai-authenticated-user-email": email} : {},
       body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call",

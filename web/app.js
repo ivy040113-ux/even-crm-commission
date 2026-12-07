@@ -56,6 +56,7 @@ let statusTimer;
 let periodObserver = 0;
 const manualRefreshes = new Set();
 const state = {trend: [], tab: "dashboard", period: null, meta: {staff: [], periods: []}, accrualPage: 1, accrualPages: 0,
+  accrualView: "entries", refundPage: 1, refundRequest: 0, refundNotes: new Map(),
   exceptionPage: 1, exceptionPages: 0, rowMap: new Map(), staffRules: [], staffDirectory: [], skuRules: []};
 
 function registerRows(rows) {
@@ -108,7 +109,7 @@ async function activate(tab) {
   $("#periodPicker").classList.toggle("hidden", !showPeriod);
   $("#btnRefresh").classList.toggle("hidden", !showPeriod);
   $("#syncStatus").hidden = true;
-  history.replaceState(null, "", `#${tab}`);
+  history.replaceState(null, "", tab === "accruals" && state.accrualView === "refunds" ? "#accruals/refunds" : `#${tab}`);
   if (adminTabs.has(tab)) {
     clearTimeout(statusTimer);
     periodObserver++;
@@ -169,7 +170,7 @@ async function loadAdminHistory(tab, page = 1) {
 }
 async function loadCurrent() {
   if (state.tab === "dashboard") return loadDashboard();
-  if (state.tab === "accruals") return loadAccruals();
+  if (state.tab === "accruals") return state.accrualView === "refunds" ? loadRefunds() : loadAccruals();
   if (state.tab === "exceptions") return loadExceptions();
   const tab = $("[data-rule-tab].active")?.dataset.ruleTab || "staff";
   return showRuleTab(tab);
@@ -256,6 +257,90 @@ async function loadAccruals() {
   $("#accrualsTable").innerHTML = `<thead><tr><th>CI / 单据</th><th>单据日期</th><th>发货日期</th><th>订单号</th><th>门店</th><th>销售</th><th>首复购</th>
     <th class="num">计佣基数</th><th class="num">商品计提</th><th class="num">签约费</th><th>结算币种</th><th class="num">费率</th><th>状态</th></tr></thead>
     <tbody>${rows || emptyRow(13, data.refreshed.ready ? "暂无匹配记录" : "正在准备月度计提…")}</tbody>`;
+}
+
+function selectAccrualView(view) {
+  state.accrualView = view;
+  $$("[data-accrual-view]").forEach(button => {
+    const active = button.dataset.accrualView === view;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+  $$("[data-accrual-content]").forEach(panel => panel.classList.toggle("hidden", panel.dataset.accrualContent !== view));
+}
+
+function refundTag(label, style) {
+  return `<span class="tag ${style}">${esc(label)}</span>`;
+}
+
+function refundTotals(lines, amountKey, currencyKey) {
+  const totals = new Map();
+  for (const line of lines) {
+    if (line[amountKey] == null) continue;
+    const currency = line[currencyKey] || "";
+    totals.set(currency, (totals.get(currency) || 0) + Number(line[amountKey]));
+  }
+  return [...totals].map(([currency, amount]) => money(amount, currency)).join(" / ") || "—";
+}
+
+function refundNoteRow(note) {
+  const refundLines = note.lines.filter(line => line.entry_kind === "refund");
+  const matchLines = refundLines.length ? refundLines : note.lines;
+  const matched = matchLines.filter(line => line.matched).length;
+  const matchLabel = matched === matchLines.length ? "全部匹配" : matched ? "部分匹配" : "未匹配";
+  const settled = note.lines.filter(line => line.settled).length;
+  const pendingFx = note.lines.some(line => !line.settled && line.fx_issue);
+  const settlement = settled === note.lines.length ? "已冲减" : settled ? "部分冲减" : pendingFx ? "待汇率" : "待处理";
+  const signs = note.lines.filter(line => line.entry_kind === "signing_reversal");
+  return `<tr>
+    <td><button class="btn btn-mini" data-action="open-credit-note" data-id="${esc(note.key)}">${esc(note.credit_note_no || "未提供信用单号")}</button></td>
+    <td>${dateTime(note.occurred_at)}</td><td>${esc(note.period)}</td><td class="num">${refundTotals(refundLines, "refund_amount", "refund_currency")}</td>
+    <td>${refundTag(matchLabel, matched === matchLines.length ? "ok" : "warn")}<div class="tiny">${matched} / ${matchLines.length} 行</div></td>
+    <td>${refundTag(settlement, settled === note.lines.length ? "ok" : "warn")}${pendingFx && settled ? '<div class="tiny">部分待汇率</div>' : ""}</td>
+    <td class="num strong">${refundTotals(refundLines, "amount", "currency")}</td>
+    <td class="num">${refundTotals(signs, "amount", "currency")}</td></tr>`;
+}
+
+async function loadRefunds() {
+  const request = ++state.refundRequest;
+  const period = state.period;
+  const q = $("#refundSearch").value.trim();
+  const data = await api("/api/finance/credit-notes?" + qs({period, q, page: state.refundPage}));
+  if (request !== state.refundRequest || state.period !== period || state.tab !== "accruals" || state.accrualView !== "refunds") return;
+  state.refundPage = data.page;
+  state.refundNotes = new Map(data.items.map(note => [note.key, note]));
+  $("#refundCount").textContent = `共 ${data.total} 单`;
+  $("#refundPage").textContent = `第 ${data.pages ? data.page : 0} / ${data.pages} 页`;
+  $('[data-action="refunds-prev"]').disabled = data.page <= 1;
+  $('[data-action="refunds-next"]').disabled = data.page >= data.pages;
+  setStatus("#refundFreshness", {...data.refreshed, preview: false});
+  const empty = data.refreshed.ready ? "所选月份暂无匹配的信用单" : "所选月份暂无已保存的退款记录";
+  $("#refundTable").innerHTML = `<thead><tr><th>信用单号</th><th>信用单创建时间</th><th>冲减月份</th>
+    <th class="num">退款原币金额</th><th>原计提匹配</th><th>冲减状态</th><th class="num">商品佣金冲减</th><th class="num">签约费冲回</th></tr></thead>
+    <tbody>${data.items.map(refundNoteRow).join("") || emptyRow(8, empty)}</tbody>`;
+}
+
+function openCreditNote(key) {
+  const note = state.refundNotes.get(key);
+  if (!note) return;
+  const rows = note.lines.map(line => {
+    const signing = line.entry_kind === "signing_reversal";
+    const match = line.matched ? refundTag("已匹配", "ok") : refundTag("未匹配", "warn");
+    const settled = line.settled ? refundTag("已冲减", "ok") : refundTag(line.fx_issue ? "待汇率" : "待处理", "warn");
+    const original = line.commission_id ? `<button class="btn btn-mini" data-action="open-commission" data-id="${esc(line.commission_id)}">查看完整台账</button>` : "";
+    return `<tr><td class="wrap">${esc(signing ? "签约费冲回" : line.sku || "—")}
+      ${signing ? "" : `<div class="tiny">${esc(line.description)}</div>`}</td>
+      <td>${esc(line.order || "—")}<div class="tiny">${esc([line.store, line.staff].filter(Boolean).join(" · "))}</div></td>
+      <td class="num">${fmt(line.quantity)}</td><td class="num">${money(line.refund_amount, line.refund_currency)}</td>
+      <td>${esc(line.invoice_no || "—")}<div class="tiny">${esc(line.original_accrual_period || "")}</div>${original}</td>
+      <td>${match}<div class="tiny">${esc(line.match_method)}</div></td><td class="wrap">${settled}
+      ${line.issues.length ? `<div class="tiny">${esc(line.issues.join("；"))}</div>` : ""}</td>
+      <td class="num">${money(line.amount, line.currency)}</td></tr>`;
+  }).join("");
+  openDrawer(note.credit_note_no || "信用单详情", `<div class="drawer-section">
+    <p class="card-sub">创建时间 ${dateTime(note.occurred_at)} · 冲减月份 ${esc(note.period)}</p>
+    <div class="table-wrap"><table><thead><tr><th>退款商品</th><th>订单</th><th class="num">数量</th><th class="num">退款原币金额</th>
+      <th>原发票 / 计提月份</th><th>匹配状态</th><th>冲减状态</th><th class="num">冲减金额</th></tr></thead><tbody>${rows}</tbody></table></div></div>`);
 }
 
 function kitReviewBox(row) {
@@ -509,6 +594,12 @@ async function refreshCurrentMonth() {
 }
 
 document.addEventListener("click", event => {
+  const accrualView = event.target.closest("[data-accrual-view]");
+  if (accrualView && accrualView.dataset.accrualView !== state.accrualView) {
+    selectAccrualView(accrualView.dataset.accrualView);
+    guard(() => activate("accruals"));
+    return;
+  }
   const ruleTab = event.target.closest("[data-rule-tab]");
   if (ruleTab) { guard(() => showRuleTab(ruleTab.dataset.ruleTab)); return; }
   const element = event.target.closest("[data-action]");
@@ -518,14 +609,21 @@ document.addEventListener("click", event => {
   guard(async () => {
     if (action === "open-entry") return openEntry(element.dataset.id);
     if (action === "open-commission") return openCommission(element.dataset.id);
+    if (action === "open-credit-note") return openCreditNote(element.dataset.id);
     if (action === "filter-staff") {
       if (![...$("#accrualStaff").options].some(option => option.value === element.dataset.id)) {
         $("#accrualStaff").insertAdjacentHTML("beforeend", `<option value="${esc(element.dataset.id)}">未分配</option>`);
       }
-      $("#accrualStaff").value = element.dataset.id; state.accrualPage = 1; return activate("accruals");
+      $("#accrualStaff").value = element.dataset.id; state.accrualPage = 1;
+      selectAccrualView("entries");
+      return activate("accruals");
     }
     if (action === "accruals-prev") { state.accrualPage--; return loadAccruals(); }
     if (action === "accruals-next") { state.accrualPage++; return loadAccruals(); }
+    if (action === "refunds-prev" || action === "refunds-next") {
+      state.refundPage += action === "refunds-prev" ? -1 : 1;
+      return loadRefunds();
+    }
     if (action === "exceptions-prev") { state.exceptionPage--; return loadExceptions(); }
     if (action === "exceptions-next") { state.exceptionPage++; return loadExceptions(); }
     if (action === "load-accruals") { state.accrualPage = 1; return loadAccruals(); }
@@ -547,6 +645,11 @@ document.addEventListener("click", event => {
   });
 });
 document.addEventListener("submit", event => {
+  if (event.target.id === "refundSearchForm") {
+    event.preventDefault();
+    state.refundPage = 1;
+    return guard(loadRefunds);
+  }
   if (event.target.id === "monthQuotesForm") {
     event.preventDefault();
     return guard(() => saveMonthQuotes(event.target));
@@ -562,7 +665,7 @@ document.addEventListener("submit", event => {
 $$(".nav-item").forEach(button => button.addEventListener("click", () => guard(() => activate(button.dataset.tab))));
 $("#globalPeriod").addEventListener("change", () => guard(async () => {
   if (!$("#globalPeriod").value) { $("#globalPeriod").value = state.period; return; }
-  state.period = $("#globalPeriod").value; state.accrualPage = 1; state.exceptionPage = 1; await openPeriod();
+  state.period = $("#globalPeriod").value; state.accrualPage = 1; state.refundPage = 1; state.exceptionPage = 1; await openPeriod();
 }));
 $("#btnRefresh").addEventListener("click", () => guard(refreshCurrentMonth));
 $("#trendCurrency").addEventListener("change", renderTrend);
@@ -585,6 +688,7 @@ document.addEventListener("keydown", event => { if (event.key === "Escape") clos
   if (!state.user) return;
   const today = new Date(Date.now() + 8 * 3600000);
   state.period = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
-  const requested = location.hash.slice(1), tab = ["settlements", "orders"].includes(requested) ? "accruals" : requested;
+  const requested = location.hash.slice(1), tab = ["settlements", "orders", "accruals/refunds"].includes(requested) ? "accruals" : requested;
+  if (requested === "accruals/refunds") selectAccrualView("refunds");
   await Promise.all([guard(loadMeta), guard(() => activate(Object.hasOwn(TITLES, tab) ? tab : "dashboard"))]);
 })();

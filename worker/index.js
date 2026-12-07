@@ -3,7 +3,7 @@ import brandLogo from "../web/even-realities.png";
 import brandIcon from "../web/even-realities-icon.png";
 import { AppError, configured, currentMonth, invoiceInfoObject, makeCRM, monthCheck, relativeMonth } from "./crm.js";
 import { all, configuredPeople, one, rules, saveRefundAlias, saveReview, saveSkuRule, saveStaffRule, staffRuleHistory } from "./rules.js";
-import { commissionDetail, entriesForPeriod, listEntries, listExceptions, monthlyTrend, overview } from "./ledger.js";
+import { commissionDetail, entriesForPeriod, listCreditNotes, listEntries, listExceptions, monthlyTrend, overview } from "./ledger.js";
 import { advanceFinanceSync, defaultPeriod, refreshInfo, refreshPeriod, requestMonth } from "./refresh.js";
 import { monthQuotes, saveMonthQuotes } from "./fx.js";
 import { KIT_POLICY, starterKitTemplates } from "./starter-kit.js";
@@ -162,6 +162,14 @@ export default {
         const period = periodOf(url), refreshed = await refreshInfo(env.DB, period), q = url.searchParams;
         const result = await listEntries(env.DB, {period, staff_id: q.get("staff_id") || "", kind: q.get("kind") || "",
           status: q.get("status") || "", q: q.get("q")?.trim() || "", page: page(url), size: 20});
+        return response({...result, refreshed});
+      }
+      if (path === "/api/finance/credit-notes" && method === "GET") {
+        const period = periodOf(url);
+        const [result, refreshed] = await Promise.all([
+          listCreditNotes(env.DB, {period, q: url.searchParams.get("q")?.trim() || "", page: page(url)}),
+          refreshInfo(env.DB, period),
+        ]);
         return response({...result, refreshed});
       }
       if (path.startsWith("/api/finance/commissions/") && method === "GET") {

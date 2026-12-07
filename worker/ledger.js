@@ -81,6 +81,50 @@ export async function listEntries(db, {period, staff_id = "", kind = "", status 
   return selectEntries(db, conditions, args, page, size);
 }
 
+export async function listCreditNotes(db, {period, q = "", page = 1, size = 20}) {
+  monthCheck(period);
+  const scope = `WITH refunds AS (
+    SELECT *, COALESCE('id:' || NULLIF(json_extract(data,'$.credit_note_id'),''),
+      'no:' || NULLIF(json_extract(data,'$.cn_no'),''), 'entry:' || entry_id) note_key
+    FROM ${visible} WHERE period=? AND provisional=0 AND entry_kind IN ('refund','signing_reversal')
+  ), notes AS (
+    SELECT note_key, MAX(occurred_at) occurred_at FROM refunds GROUP BY note_key
+    HAVING MAX(instr(lower(COALESCE(json_extract(data,'$.cn_no'),'')), lower(?))) > 0
+  )`;
+  const filters = [period, q.slice(0, 128)];
+  const total = Number((await one(db, `${scope} SELECT COUNT(*) count FROM notes`, ...filters))?.count || 0);
+  const pages = Math.ceil(total / size), current = pages ? Math.min(Math.max(1, page), pages) : 1;
+  const rows = await all(db, `${scope}, selected AS (
+    SELECT * FROM notes ORDER BY occurred_at DESC,note_key LIMIT ? OFFSET ?
+  )
+  SELECT r.*, ci.period original_accrual_period
+  FROM selected s JOIN refunds r USING(note_key)
+  LEFT JOIN ${table} ci ON ci.entry_id=json_extract(r.data,'$.original_ci_entry_id') AND ci.entry_kind='ci'
+  ORDER BY s.occurred_at DESC,s.note_key,r.entry_kind,r.entry_id`, ...filters, size, (current - 1) * size);
+  const notes = new Map();
+  for (const row of rows) {
+    const item = parseEntry(row);
+    if (!notes.has(row.note_key)) notes.set(row.note_key, {
+      key: row.note_key, credit_note_no: item.data.cn_no || null, credit_note_status: item.data.credit_note_status || null,
+      occurred_at: item.occurred_at, period: item.period, lines: [],
+    });
+    const signing = item.entry_kind === "signing_reversal";
+    const amount = signing ? item.signing_fee : item.commission_amount;
+    const matched = Boolean(item.data.original_ci_entry_id);
+    const settled = matched && amount != null && !item.issues.length;
+    notes.get(row.note_key).lines.push({
+      entry_kind: item.entry_kind, order: item.order_name || item.order_id, store: item.data.store_name,
+      staff: item.staff_name, sku: item.data.refund_sku, description: item.data.refund_description,
+      quantity: signing ? null : item.data.refund_qty, refund_amount: signing ? null : item.data.refund_amount,
+      refund_currency: item.data.fx?.original_currency || item.currency, invoice_no: item.ci_no,
+      original_accrual_period: row.original_accrual_period, commission_id: matched ? item.commission_id : null,
+      match_method: item.data.match_method, matched, settled, amount: settled ? amount : null,
+      currency: signing ? item.signing_currency : item.currency, fx_issue: item.data.fx?.issue, issues: item.issues,
+    });
+  }
+  return {items: [...notes.values()], total, page: current, pages};
+}
+
 export async function listExceptions(db, {period, type = "", q = "", page = 1, size = 30} = {}) {
   monthCheck(period);
   const conditions = ["period=?", "issues<>'[]'"], args = [period];
