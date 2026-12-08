@@ -24,10 +24,28 @@ const searchText = sql => `COALESCE(NULLIF(TRIM(CAST(${sql} AS TEXT)), ''), '—
 const contains = sql => `instr(lower(${sql}), lower(?)) > 0`;
 const optionValue = spec => searchText(spec.option || spec.sql);
 
+function validDay(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000-")) return false;
+  const day = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === value;
+}
+
 export function addListFilters(conditions, args, fields, filters, omit) {
   for (const [field, filter] of Object.entries(filters)) {
     const spec = fieldSpec(fields, field);
-    const exact = typeof filter === "object" && filter !== null && Object.hasOwn(filter, "exact");
+    const structured = typeof filter === "object" && filter !== null;
+    if (structured && (Object.hasOwn(filter, "from") || Object.hasOwn(filter, "to"))) {
+      const {from = "", to = ""} = filter;
+      if (!spec.day || (from !== "" && !validDay(from)) || (to !== "" && !validDay(to)) || (from && to && from > to)) {
+        throw new AppError("日期范围无效，请检查开始和结束日期", 400);
+      }
+      if (field !== omit) {
+        if (from) { conditions.push(`(${spec.day}) >= ?`); args.push(from); }
+        if (to) { conditions.push(`(${spec.day}) <= ?`); args.push(to); }
+      }
+      continue;
+    }
+    const exact = structured && Object.hasOwn(filter, "exact");
     const value = exact ? filter.exact : filter;
     if (typeof value !== "string" || value.length > 120) throw new AppError("搜索值无效", 400);
     let query = value.trim();
@@ -62,10 +80,12 @@ export const amountText = (amount, currency) => `(${numberText(amount)}) || CASE
 
 export function dateField(value) {
   const date = `CASE WHEN ${value} < 1000000000000 THEN ${value} ELSE ${value} / 1000 END, 'unixepoch', '+8 hours'`;
+  const day = `CASE WHEN ${value} THEN strftime('%Y-%m-%d', ${date}) END`;
   return {
     sql: `CASE WHEN ${value} THEN strftime('%Y-%m-%d %H:%M:%S', ${date}) || ' ' ||
       printf('%s/%d/%d %s', strftime('%Y', ${date}), strftime('%m', ${date}), strftime('%d', ${date}), strftime('%H:%M:%S', ${date})) END`,
-    option: `CASE WHEN ${value} THEN strftime('%Y-%m-%d', ${date}) END`,
+    option: day,
+    day,
   };
 }
 

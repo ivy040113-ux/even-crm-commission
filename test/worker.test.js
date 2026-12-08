@@ -85,9 +85,12 @@ test("组合筛选和联想作用于完整列表，退款金额按整张信用�
   const env = accountEnvironment(), period = "2026-11", timestamp = ms(11, 2);
   const admin = await signIn(env, ownerEmail, ownerPassword);
   const cookie = admin.headers.get("Set-Cookie").split(";")[0];
-  const get = async (route, filters = {}, page = 1, extra = {}) => {
+  const request = (route, filters = {}, page = 1, extra = {}) => {
     const params = new URLSearchParams({period, filters: JSON.stringify(filters), page, ...extra});
-    const result = await worker.fetch(new Request(origin + route + "?" + params, {headers: {Cookie: cookie}}), env);
+    return worker.fetch(new Request(origin + route + "?" + params, {headers: {Cookie: cookie}}), env);
+  };
+  const get = async (...args) => {
+    const result = await request(...args);
     const data = await result.json();
     assert.equal(result.status, 200, JSON.stringify(data));
     return data;
@@ -105,10 +108,13 @@ test("组合筛选和联想作用于完整列表，退款金额按整张信用�
       JSON.stringify({credit_note_id: "note-" + index, cn_no: "CN-" + index, original_ci_entry_id: "ci-0",
         refund_amount: base, fx: {original_currency: "USD"}}),occurred).run();
   };
+  const nov3 = Date.UTC(2026, 10, 2, 16), nov4 = Date.UTC(2026, 10, 3, 16);
+  const boundaries = [nov3, nov4 - 1, nov4];
   for (let index = 0; index < 56; index++) {
-    const occurred = timestamp + index * 1000, marker = index < 2 ? "特殊" : "一般";
+    const occurred = boundaries[index - 53] ?? timestamp + index * 1000;
+    const marker = index < 2 ? "特殊" : "一般", shippedAt = index === 53 ? occurred / 1000 : occurred;
     entry.bind("ci-" + index,"ci",period,occurred,"ORDER-" + index,"CI-" + index,123.456,JSON.stringify([marker + "异常"]),
-      JSON.stringify({store_name: marker + "门店", shipped_at: timestamp}),occurred).run();
+      JSON.stringify({store_name: marker + "门店", shipped_at: shippedAt}),occurred).run();
     addRefund("cn-" + index, index, occurred, index ? 50 : 1200, -20);
     log.bind(occurred,marker,index ? "error" : "success").run();
     audit.bind(occurred,marker,JSON.stringify({index, note: index ? "普通" : "指定备注"})).run();
@@ -148,6 +154,22 @@ test("组合筛选和联想作用于完整列表，退款金额按整张信用�
   assert.deepEqual((await suggest("/api/finance/audit", "result", "备注")).options, ["指定备注"]);
   assert.equal((await get("/api/finance/audit", {result: {exact: "指定备注"}})).items.length, 1);
   assert.deepEqual((await suggest("/api/admin/logs", "result", "", {target: {exact: "特殊"}})).options, ["失败", "成功"]);
+
+  const dateRange = {from: "2026-11-02", to: "2026-11-03"};
+  const lastPage = await get(accruals, {shipped_at: dateRange, currency: {exact: "EUR"}}, 3);
+  assert.deepEqual([lastPage.total, lastPage.pages, lastPage.page], [55, 3, 3]);
+  assert.ok(lastPage.items.some(row => row.entry_id === "ci-0"));
+  const endDay = {from: "2026-11-03", to: "2026-11-03"};
+  assert.deepEqual((await get(accruals, {shipped_at: endDay})).items.map(row => row.entry_id), ["ci-54", "ci-53"]);
+  assert.deepEqual((await get(exceptions, {occurred_at: endDay, issues: {exact: "一般异常"}})).items.map(row => row.entry_id), ["ci-54", "ci-53"]);
+  assert.deepEqual((await get(refunds, {occurred_at: {from: "2026-11-03"}})).items.map(note => note.credit_note_no), ["CN-55", "CN-54", "CN-53"]);
+  assert.equal((await get(refunds, {occurred_at: {to: "2026-11-03"}})).total, 55);
+  assert.deepEqual((await get("/api/finance/audit", {time: endDay})).items.map(row => JSON.parse(row.detail).index), [54, 53]);
+  assert.equal((await get("/api/admin/logs", {time: endDay})).items.length, 2);
+  assert.deepEqual((await suggest(accruals, "store", "", {shipped_at: endDay})).options, ["一般门店"]);
+  assert.equal((await request(accruals, {shipped_at: {from: "2026-11-04", to: "2026-11-03"}})).status, 400);
+  assert.equal((await request(accruals, {shipped_at: {from: "2026-02-30"}})).status, 400);
+  assert.equal((await request(accruals, {staff: {from: "2026-11-01"}})).status, 400);
 });
 
 const ref = _id => ({_id});

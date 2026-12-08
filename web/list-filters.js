@@ -1,4 +1,5 @@
 const normalize = value => value.trim().toLowerCase();
+export const dateFilter = label => ({label, type: "date"});
 let openPicker;
 let nextPickerId = 0;
 
@@ -33,12 +34,12 @@ export function createListFilters(table, fields, onChange, getOptions) {
 
   function updateOptions() {
     const term = normalize(search.value);
-    const choices = Object.entries(fields).filter(([key, label]) => !values.has(key) && normalize(label).includes(term));
-    options.replaceChildren(...choices.map(([key, label]) => {
+    const choices = Object.entries(fields).filter(([key, field]) => !values.has(key) && normalize(field.label ?? field).includes(term));
+    options.replaceChildren(...choices.map(([key, field]) => {
       const button = document.createElement("button");
       button.type = "button";
-      button.textContent = label;
-      button.addEventListener("click", () => addField(key, label));
+      button.textContent = field.label ?? field;
+      button.addEventListener("click", () => addField(key, field));
       return button;
     }));
     empty.hidden = choices.length > 0;
@@ -52,23 +53,50 @@ export function createListFilters(table, fields, onChange, getOptions) {
     if (focus) add.focus();
   }
 
-  function addField(key, label) {
-    const chip = document.createElement("div");
-    chip.className = "field-chip";
+  function dateControl(chip, key, label) {
+    chip.innerHTML = `<div class="field-date-range" role="group">
+      <span class="field-date-label"></span>
+      <div class="field-date-inputs">
+        <label><span>开始日期</span><input type="date" min="0001-01-01" max="9999-12-31" /></label>
+        <label><span>结束日期</span><input type="date" min="0001-01-01" max="9999-12-31" /></label>
+      </div>
+      <p class="field-date-error" role="status" hidden></p>
+    </div>`;
+    chip.querySelector(".field-date-range").setAttribute("aria-label", label);
+    chip.querySelector(".field-date-label").textContent = label;
+    const [start, end] = chip.querySelectorAll("input");
+    const error = chip.querySelector(".field-date-error");
+    function applyRange() {
+      const from = start.value, to = end.value;
+      const reversed = from && to && from > to;
+      const invalid = reversed || !start.validity.valid || !end.validity.valid;
+      error.hidden = !invalid;
+      error.textContent = invalid ? (reversed ? "结束日期须在开始日期当天或之后" : "请输入有效日期") : "";
+      start.setAttribute("aria-invalid", String(Boolean(invalid)));
+      end.setAttribute("aria-invalid", String(Boolean(invalid)));
+      if (invalid) return;
+      const previous = values.get(key);
+      if (previous?.from === from && previous?.to === to) return;
+      values.set(key, from || to ? {from, to} : "");
+      notify();
+    }
+    start.addEventListener("input", applyRange);
+    end.addEventListener("input", applyRange);
+    return {input: start};
+  }
+
+  function valueControl(chip, key, label) {
     const listId = `filter-values-${++nextPickerId}`;
     chip.innerHTML = `<div class="field-value-picker"><label><span></span><span class="field-value-input">
         <input type="text" role="combobox" aria-autocomplete="list" aria-controls="${listId}" aria-expanded="false"
           placeholder="选择或输入" maxlength="120" autocomplete="off" /></span></label>
         <div class="field-menu field-value-menu" hidden><div id="${listId}" class="field-options" role="listbox"></div>
-          <p class="field-empty" role="status" hidden></p></div></div>
-      <button type="button" class="field-remove">×</button>`;
+          <p class="field-empty" role="status" hidden></p></div></div>`;
     const valuePicker = chip.querySelector(".field-value-picker"), choiceList = chip.querySelector("[role=listbox]");
-    const input = chip.querySelector("input"), remove = chip.querySelector("button");
+    const input = chip.querySelector("input");
     const choiceMenu = chip.querySelector(".field-value-menu"), message = choiceMenu.querySelector("p");
     chip.querySelector("label > span").textContent = label;
     choiceList.setAttribute("aria-label", `${label}选项`);
-    remove.setAttribute("aria-label", `移除${label}筛选`);
-    values.set(key, "");
 
     let controller, optionTimer, active = -1;
     function closeChoices() {
@@ -172,9 +200,23 @@ export function createListFilters(table, fields, onChange, getOptions) {
     valuePicker.addEventListener("focusout", event => {
       if (!valuePicker.contains(event.relatedTarget)) closeChoices();
     });
+    return {input, closeChoices};
+  }
+
+  function addField(key, field) {
+    const label = field.label ?? field;
+    const chip = document.createElement("div");
+    chip.className = "field-chip";
+    values.set(key, "");
+    const control = field.type === "date" ? dateControl(chip, key, label) : valueControl(chip, key, label);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "field-remove";
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", `移除${label}筛选`);
     remove.addEventListener("click", () => {
       const applied = values.get(key);
-      closeChoices();
+      control.closeChoices?.();
       values.delete(key);
       chip.remove();
       clear.hidden = !values.size;
@@ -182,10 +224,11 @@ export function createListFilters(table, fields, onChange, getOptions) {
       add.focus();
       if (applied) notify(true);
     });
+    chip.append(remove);
     chips.append(chip);
     clear.hidden = false;
     close();
-    input.focus();
+    control.input.focus();
   }
 
   add.addEventListener("click", () => {
@@ -233,15 +276,21 @@ const cellValue = cell => {
 };
 const displayValue = cell => cellValue(cell).trim() || "—";
 const cellContains = (cell, filter) => {
-  if (typeof filter === "object") return displayValue(cell) === filter.exact;
+  if (typeof filter === "object") {
+    if (Object.hasOwn(filter, "exact")) return displayValue(cell) === filter.exact;
+    const day = cell.dataset.filterDay;
+    return Boolean(day && (!filter.from || day >= filter.from) && (!filter.to || day <= filter.to));
+  }
   const term = normalize(filter), value = normalize(displayValue(cell));
   return value.includes(term) || (cell.classList.contains("num") && value.replaceAll(",", "").includes(term));
 };
 
 export function updateLocalList(table) {
   if (!localLists.has(table)) {
-    const fields = Object.fromEntries(Array.from(table.tHead.rows[0].cells, (cell, index) => [index, cell.textContent.trim()])
-      .filter(([, label]) => label && label !== "操作"));
+    const fields = Object.fromEntries(Array.from(table.tHead.rows[0].cells).flatMap((cell, index) => {
+      const label = cell.textContent.trim();
+      return label && label !== "操作" ? [[index, cell.hasAttribute("data-filter-date") ? dateFilter(label) : label]] : [];
+    }));
     const pager = document.createElement("div");
     pager.className = "card-foot list-pager";
     pager.innerHTML = `<span class="muted" role="status"></span><div class="pager">

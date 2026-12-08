@@ -1,15 +1,23 @@
 /* 发票佣金计提：所有金额和异常均来自同源计提 API。 */
-import { createListFilters, updateLocalList } from "/list-filters.js";
+import { createListFilters, dateFilter, updateLocalList } from "/list-filters.js";
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => Array.from(document.querySelectorAll(selector));
 const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]));
 const fmt = (value, digits = 2) => value === null || value === undefined || value === "" ? "—" : Number(value).toLocaleString("en-US", {maximumFractionDigits: digits});
 const money = (value, currency = "") => `${fmt(value)}${currency ? " " + esc(currency) : ""}`;
-const dateTime = value => {
+const timestampDate = value => {
   const number = Number(value);
-  return value && Number.isFinite(number) ? new Date(number < 1e12 ? number * 1000 : number).toLocaleString("zh-CN", {hour12: false, timeZone: "Asia/Shanghai"}) : "—";
+  return value && Number.isFinite(number) ? new Date(number < 1e12 ? number * 1000 : number) : null;
 };
+const dateTime = value => timestampDate(value)?.toLocaleString("zh-CN", {hour12: false, timeZone: "Asia/Shanghai"}) || "—";
+const localDayFormat = new Intl.DateTimeFormat("en", {timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit"});
+function localDay(value) {
+  const date = timestampDate(value);
+  if (!date || !Number.isFinite(date.getTime())) return "";
+  const parts = Object.fromEntries(localDayFormat.formatToParts(date).map(({type, value}) => [type, value]));
+  return `${parts.year.padStart(4, "0")}-${parts.month}-${parts.day}`;
+}
 const qs = object => {
   const params = new URLSearchParams();
   Object.entries(object).forEach(([key, value]) => { if (value !== "" && value !== null && value !== undefined) params.set(key, value); });
@@ -63,7 +71,7 @@ const state = {trend: [], tab: "dashboard", period: null, meta: {staff: [], peri
   exceptionPage: 1, exceptionPages: 0, rowMap: new Map(), staffRules: [], staffDirectory: [], skuRules: []};
 const listRequests = {};
 const isAccrualView = view => state.tab === "accruals" && state.accrualView === view;
-const historyFields = {time: "时间", action: "操作", actor: "执行者", target: "对象", result: "结果"};
+const historyFields = {time: dateFilter("时间"), action: "操作", actor: "执行者", target: "对象", result: "结果"};
 const listSources = {
   accruals: {path: "/api/finance/accruals", context: () => ({period: state.period, staff_id: $("#accrualStaff").value,
     kind: $("#accrualKind").value, status: $("#accrualState").value, q: $("#accrualSearch").value.trim()})},
@@ -83,16 +91,16 @@ function remoteFilters(list, table, fields, onChange) {
 }
 const listFilters = {
   accruals: remoteFilters("accruals", "#accrualsTable", {
-    document: "CI / 单据", occurred_at: "单据日期", shipped_at: "发货日期", order: "订单号", store: "门店", staff: "销售",
+    document: "CI / 单据", occurred_at: dateFilter("单据日期"), shipped_at: dateFilter("发货日期"), order: "订单号", store: "门店", staff: "销售",
     order_kind: "首复购", base_amount: "计佣基数", commission_amount: "商品计提", signing_fee: "签约费", currency: "结算币种",
     rate: "费率", status: "状态", issues: "异常原因", entry_kind: "记录类型", signing_currency: "签约费币种",
   }, () => { state.accrualPage = 1; if (isAccrualView("entries")) guard(loadAccruals); }),
   refunds: remoteFilters("refunds", "#refundTable", {
-    document: "信用单号", occurred_at: "信用单创建时间", period: "冲减月份", refund_amount: "退款原币金额",
+    document: "信用单号", occurred_at: dateFilter("信用单创建时间"), period: "冲减月份", refund_amount: "退款原币金额",
     match: "原计提匹配", status: "冲减状态", commission_amount: "商品佣金冲减", signing_fee: "签约费冲回",
   }, () => { state.refundPage = 1; if (isAccrualView("refunds")) guard(loadRefunds); }),
   exceptions: remoteFilters("exceptions", "#exceptionsTable", {
-    order: "订单号", document: "CI / 单据", staff: "销售", issues: "异常原因", occurred_at: "单据日期",
+    order: "订单号", document: "CI / 单据", staff: "销售", issues: "异常原因", occurred_at: dateFilter("单据日期"),
   }, () => { state.exceptionPage = 1; if (state.tab === "exceptions") guard(loadExceptions); }),
   audit: remoteFilters("audit", "#auditTable", historyFields, () => { if (state.tab === "audit") guard(() => loadAdminHistory("audit")); }),
   logs: remoteFilters("logs", "#logTable", historyFields, () => { if (state.tab === "logs") guard(() => loadAdminHistory("logs")); }),
@@ -172,9 +180,9 @@ async function loadAccounts() {
   const {items} = await api("/api/admin/accounts");
   state.accounts = items;
   const rows = items.map(account => `<tr><td>${esc(account.email)}</td><td>${esc(ROLE_NAMES[account.role])}</td>
-    <td>${account.enabled ? "启用" : "停用"}</td><td>${dateTime(account.updated_at)}</td>
+    <td>${account.enabled ? "启用" : "停用"}</td><td data-filter-day="${localDay(account.updated_at)}">${dateTime(account.updated_at)}</td>
     <td><button class="btn btn-mini" data-action="edit-account" data-email="${esc(account.email)}">编辑</button></td></tr>`).join("");
-  $("#accountTable").innerHTML = `<thead><tr><th>邮箱</th><th>角色</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead>
+  $("#accountTable").innerHTML = `<thead><tr><th>邮箱</th><th>角色</th><th>状态</th><th data-filter-date>更新时间</th><th>操作</th></tr></thead>
     <tbody>${rows || emptyRow(5)}</tbody>`;
   updateLocalList($("#accountTable"));
 }
@@ -537,10 +545,11 @@ async function saveStaffRule(form) {
 async function openStaffRuleHistory(staffId) {
   const data = await api(`/api/finance/rules/staff/history?${qs({staff_id: staffId})}`);
   const rate = value => value === null || value === undefined ? "—" : `${fmt(value * 100)}%`;
-  const rows = data.items.map(change => `<tr><td>${dateTime(change.created_at)}</td><td>${esc(change.actor)}</td><td>${esc(change.after.effective_from || "保存时")}</td>
+  const rows = data.items.map(change => `<tr><td data-filter-day="${localDay(change.created_at)}">${dateTime(change.created_at)}</td><td>${esc(change.actor)}</td>
+    <td data-filter-day="${esc(change.after.effective_from || localDay(change.created_at))}">${esc(change.after.effective_from || "保存时")}</td>
     <td>${rate(change.before?.starter_rate)} → ${rate(change.after.starter_rate)}<div class="tiny">Reorder ${rate(change.before?.reorder_rate)} → ${rate(change.after.reorder_rate)}</div></td>
     <td>${money(change.before?.signing_fee, change.before?.signing_fee_currency)} → ${money(change.after.signing_fee, change.after.signing_fee_currency)}</td><td class="wrap">${esc(change.after.note || "—")}</td></tr>`).join("");
-  openDrawer("人员费率变更记录", `<div class="drawer-section table-wrap"><table><thead><tr><th>修改时间</th><th>操作人</th><th>生效日期</th><th>费率变化</th><th>签约费变化</th><th>备注</th></tr></thead><tbody>${rows || emptyRow(6)}</tbody></table></div>`);
+  openDrawer("人员费率变更记录", `<div class="drawer-section table-wrap"><table><thead><tr><th data-filter-date>修改时间</th><th>操作人</th><th data-filter-date>生效日期</th><th>费率变化</th><th>签约费变化</th><th>备注</th></tr></thead><tbody>${rows || emptyRow(6)}</tbody></table></div>`);
 }
 
 async function loadSkuRules() {

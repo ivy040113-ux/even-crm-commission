@@ -94,6 +94,13 @@ textarea.input { width: 100%; min-height: 70px; resize: vertical; }
 .field-value-picker, .field-value-input { position: relative; min-width: 0; }
 .field-value-input::after { content: ""; position: absolute; top: 10px; right: 9px; width: 6px; height: 6px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); pointer-events: none; }
 .field-chip input { width: min(170px, 38vw); min-width: 60px; padding: 4px 24px 4px 6px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--panel); color: var(--text); font-size: 14px; }
+.field-date-range { display: grid; min-width: 0; gap: 4px; padding: 6px 0 6px 8px; }
+.field-date-label { font-weight: 650; }
+.field-date-inputs { display: flex; flex-wrap: wrap; gap: 6px; }
+.field-date-inputs label { display: grid; justify-items: start; gap: 2px; padding-left: 0; }
+.field-date-inputs input { width: 138px; max-width: 100%; padding: 4px 6px; }
+.field-date-inputs input[aria-invalid="true"] { border-color: var(--danger); }
+.field-date-error { margin: 0; color: var(--danger); font-size: 13px; }
 .field-value-menu { width: min(305px, calc(100vw - 24px)); }
 .field-menu-up { top: auto; bottom: calc(100% + 6px); }
 .field-value-menu .field-options { margin-top: 0; }
