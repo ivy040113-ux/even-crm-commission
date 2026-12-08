@@ -1,11 +1,12 @@
 const normalize = value => value.trim().toLowerCase();
 let openPicker;
+let nextPickerId = 0;
 
 document.addEventListener("pointerdown", event => {
   if (openPicker && !openPicker.picker.contains(event.target)) openPicker.close();
 });
 
-export function createListFilters(table, fields, onChange) {
+export function createListFilters(table, fields, onChange, getOptions) {
   const bar = document.createElement("div");
   bar.className = "field-filters";
   bar.innerHTML = `<div class="field-picker">
@@ -54,23 +55,126 @@ export function createListFilters(table, fields, onChange) {
   function addField(key, label) {
     const chip = document.createElement("div");
     chip.className = "field-chip";
-    chip.innerHTML = `<label><span></span><input type="search" placeholder="输入关键词" maxlength="120" autocomplete="off" /></label>
+    const listId = `filter-values-${++nextPickerId}`;
+    chip.innerHTML = `<div class="field-value-picker"><label><span></span><span class="field-value-input">
+        <input type="text" role="combobox" aria-autocomplete="list" aria-controls="${listId}" aria-expanded="false"
+          placeholder="选择或输入" maxlength="120" autocomplete="off" /></span></label>
+        <div class="field-menu field-value-menu" hidden><div id="${listId}" class="field-options" role="listbox"></div>
+          <p class="field-empty" role="status" hidden></p></div></div>
       <button type="button" class="field-remove">×</button>`;
-    chip.querySelector("span").textContent = label;
+    const valuePicker = chip.querySelector(".field-value-picker"), choiceList = chip.querySelector("[role=listbox]");
     const input = chip.querySelector("input"), remove = chip.querySelector("button");
+    const choiceMenu = chip.querySelector(".field-value-menu"), message = choiceMenu.querySelector("p");
+    chip.querySelector("label > span").textContent = label;
+    choiceList.setAttribute("aria-label", `${label}选项`);
     remove.setAttribute("aria-label", `移除${label}筛选`);
     values.set(key, "");
+
+    let controller, optionTimer, active = -1;
+    function closeChoices() {
+      controller?.abort();
+      clearTimeout(optionTimer);
+      choiceMenu.hidden = true;
+      input.setAttribute("aria-expanded", "false");
+      input.removeAttribute("aria-activedescendant");
+      if (openPicker?.picker === valuePicker) openPicker = undefined;
+    }
+    function positionChoices() {
+      const {left, bottom, top} = valuePicker.getBoundingClientRect();
+      choiceMenu.style.left = `${Math.min(0, window.innerWidth - left - choiceMenu.offsetWidth - 12)}px`;
+      choiceMenu.classList.toggle("field-menu-up", window.innerHeight - bottom < choiceMenu.offsetHeight && top > window.innerHeight - bottom);
+    }
+    function selectValue(value) {
+      input.value = value;
+      values.set(key, {exact: value});
+      closeChoices();
+      notify(true);
+    }
+    function choiceStatus(text) {
+      message.hidden = !text;
+      message.textContent = text;
+      positionChoices();
+    }
+    function showChoices(term, debounce = false) {
+      if (openPicker?.picker !== valuePicker) openPicker?.close();
+      openPicker = {picker: valuePicker, close: closeChoices};
+      controller?.abort();
+      clearTimeout(optionTimer);
+      const request = controller = new AbortController();
+      active = -1;
+      input.removeAttribute("aria-activedescendant");
+      input.setAttribute("aria-expanded", "true");
+      choiceMenu.hidden = false;
+      choiceList.replaceChildren();
+      choiceStatus("正在加载选项…");
+      const load = async () => {
+        try {
+          const {options: choices, more} = await getOptions(key, term, request.signal);
+          if (request.signal.aborted) return;
+          choiceList.replaceChildren(...choices.map((value, index) => {
+            const option = document.createElement("button");
+            option.type = "button";
+            option.tabIndex = -1;
+            option.id = `${listId}-${index}`;
+            option.setAttribute("role", "option");
+            option.setAttribute("aria-selected", String(values.get(key)?.exact === value));
+            option.textContent = value;
+            option.addEventListener("mousedown", event => event.preventDefault());
+            option.addEventListener("click", () => selectValue(value));
+            return option;
+          }));
+          choiceStatus(choices.length ? (more ? "继续输入以缩小选项范围" : "") : term ? "暂无匹配选项，可用关键词搜索" : "当前没有可选值");
+        } catch {
+          if (!request.signal.aborted) choiceStatus("选项暂时无法加载，可直接输入搜索");
+        }
+      };
+      if (debounce) optionTimer = setTimeout(load, 160);
+      else void load();
+    }
+    function openChoices() {
+      if (choiceMenu.hidden) showChoices(values.get(key)?.exact !== undefined ? "" : input.value.trim());
+    }
     function update() {
       const value = input.value.trim();
-      if (values.get(key) === value) return;
-      values.set(key, value);
-      notify();
+      if (values.get(key) !== value) {
+        values.set(key, value);
+        notify();
+      }
+      showChoices(value, true);
     }
+    input.addEventListener("focus", openChoices);
+    input.addEventListener("click", openChoices);
     input.addEventListener("input", event => { if (!event.isComposing) update(); });
     input.addEventListener("compositionend", update);
-    input.addEventListener("keydown", event => { if (event.key === "Enter" && !event.isComposing) notify(true); });
+    input.addEventListener("keydown", event => {
+      if (event.isComposing) return;
+      if (event.key === "Escape" && !choiceMenu.hidden) {
+        event.stopPropagation();
+        closeChoices();
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!choiceMenu.hidden && active >= 0) choiceList.children[active].click();
+        else { closeChoices(); notify(true); }
+      }
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      event.preventDefault();
+      if (choiceMenu.hidden) { openChoices(); return; }
+      const length = choiceList.children.length;
+      if (!length) return;
+      active = active < 0 ? (event.key === "ArrowDown" ? 0 : length - 1)
+        : (active + length + (event.key === "ArrowDown" ? 1 : -1)) % length;
+      const option = choiceList.children[active];
+      for (const choice of choiceList.children) choice.setAttribute("aria-selected", String(choice === option));
+      input.setAttribute("aria-activedescendant", option.id);
+      option.scrollIntoView?.({block: "nearest"});
+    });
+    valuePicker.addEventListener("focusout", event => {
+      if (!valuePicker.contains(event.relatedTarget)) closeChoices();
+    });
     remove.addEventListener("click", () => {
       const applied = values.get(key);
+      closeChoices();
       values.delete(key);
       chip.remove();
       clear.hidden = !values.size;
@@ -109,6 +213,7 @@ export function createListFilters(table, fields, onChange) {
     if (event.relatedTarget && !picker.contains(event.relatedTarget)) close();
   });
   clear.addEventListener("click", () => {
+    if (bar.contains(openPicker?.picker)) openPicker.close();
     values.clear();
     chips.replaceChildren();
     clear.hidden = true;
@@ -126,8 +231,10 @@ const cellValue = cell => {
   if (select) return select.selectedOptions[0]?.textContent || "";
   return [...cell.childNodes].map(node => node.textContent.trim()).filter(Boolean).join(" ");
 };
-const cellContains = (cell, term) => {
-  const value = normalize(cellValue(cell));
+const displayValue = cell => cellValue(cell).trim() || "—";
+const cellContains = (cell, filter) => {
+  if (typeof filter === "object") return displayValue(cell) === filter.exact;
+  const term = normalize(filter), value = normalize(displayValue(cell));
   return value.includes(term) || (cell.classList.contains("num") && value.replaceAll(",", "").includes(term));
 };
 
@@ -142,18 +249,25 @@ export function updateLocalList(table) {
     (table.closest(".table-wrap") || table).after(pager);
     const count = pager.querySelector("span"), [prev, next] = pager.querySelectorAll("button");
     const list = {page: 1, rows: []};
-    const filters = createListFilters(table, fields, () => { list.page = 1; list.render(); });
+    const matches = except => {
+      const conditions = Object.entries(filters()).filter(([index]) => index !== except);
+      return conditions.length ? list.rows.filter(row => conditions.every(([index, filter]) => cellContains(row.cells[index], filter))) : list.rows;
+    };
+    const filters = createListFilters(table, fields, () => { list.page = 1; list.render(); }, (index, term) => {
+      const options = [...new Set(matches(index).filter(row => cellContains(row.cells[index], term))
+        .map(row => displayValue(row.cells[index])))].filter(value => value.length <= 120).sort((a, b) => a.localeCompare(b));
+      return {options: options.slice(0, 20), more: options.length > 20};
+    });
     list.render = () => {
-      const conditions = Object.entries(filters()).map(([index, value]) => [index, normalize(value)]);
-      const matches = conditions.length ? list.rows.filter(row => conditions.every(([index, term]) => cellContains(row.cells[index], term))) : list.rows;
-      const pages = Math.ceil(matches.length / localPageSize);
+      const filtered = matches(), hasFilters = Object.keys(filters()).length > 0;
+      const pages = Math.ceil(filtered.length / localPageSize);
       list.page = Math.max(1, Math.min(list.page, pages));
       const start = (list.page - 1) * localPageSize;
       const empty = document.createElement("tr");
       empty.innerHTML = `<td class="empty" colspan="${table.tHead.rows[0].cells.length}">暂无匹配记录</td>`;
-      table.tBodies[0].replaceChildren(...(matches.length ? matches.slice(start, start + localPageSize) : [conditions.length ? empty : list.empty || empty]));
-      pager.hidden = list.rows.length <= localPageSize && !conditions.length;
-      count.textContent = `共 ${matches.length} 条 · 第 ${pages ? list.page : 0} / ${pages} 页`;
+      table.tBodies[0].replaceChildren(...(filtered.length ? filtered.slice(start, start + localPageSize) : [hasFilters ? empty : list.empty || empty]));
+      pager.hidden = list.rows.length <= localPageSize && !hasFilters;
+      count.textContent = `共 ${filtered.length} 条 · 第 ${pages ? list.page : 0} / ${pages} 页`;
       prev.disabled = list.page <= 1;
       next.disabled = list.page >= pages;
     };

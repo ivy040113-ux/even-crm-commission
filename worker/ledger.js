@@ -1,5 +1,5 @@
 import { AppError, monthCheck, relativeMonth } from "./crm.js";
-import { addListFilters, amountText, dateText, numberField, numberText } from "./list-filters.js";
+import { addListFilters, amountText, dateField, numberField, numberText, selectListOptions } from "./list-filters.js";
 import { all, one, readJson, round, statement } from "./rules.js";
 import { firstSettlementPolicy, settlementSQL } from "./settlement-currency.js";
 
@@ -57,9 +57,12 @@ export function parseEntry(row) {
 const cnNumber = "json_extract(data,'$.cn_no')";
 const entryFields = {
   document: `COALESCE(NULLIF(ci_no,''), NULLIF(${cnNumber},''), source_id)`,
-  occurred_at: dateText("occurred_at"),
-  shipped_at: dateText("json_extract(data,'$.shipped_at')"),
-  order: "COALESCE(NULLIF(order_name,''), NULLIF(order_id,'')) || ' ' || COALESCE(order_id,'')",
+  occurred_at: dateField("occurred_at"),
+  shipped_at: dateField("json_extract(data,'$.shipped_at')"),
+  order: {
+    sql: "COALESCE(NULLIF(order_name,''), NULLIF(order_id,'')) || ' ' || COALESCE(order_id,'')",
+    option: "COALESCE(NULLIF(order_name,''), NULLIF(order_id,''))",
+  },
   store: "NULLIF(json_extract(data,'$.store_name'),'')",
   staff: "NULLIF(staff_name,'')",
   order_kind: "CASE order_kind WHEN 'first' THEN '首包' WHEN 'reorder' THEN 'Reorder' ELSE COALESCE(NULLIF(order_kind,''), '待核对') END",
@@ -69,7 +72,12 @@ const entryFields = {
   currency: "NULLIF(currency,'')",
   rate: numberField(`(${numberText("rate * 100")}) || '%'`),
   status: "CASE WHEN issues <> '[]' THEN '待复核' WHEN entry_kind='ci' THEN '已计提' ELSE '已冲减' END",
-  issues: "(SELECT group_concat(value, '；') FROM json_each(issues))",
+  issues: {
+    sql: "(SELECT group_concat(value, '；') FROM json_each(issues))",
+    values: `json_each(CASE WHEN json_array_length(issues) THEN issues ELSE '["—"]' END) candidate`,
+    option: "candidate.value",
+    valid: "candidate.type = 'text'",
+  },
   entry_kind: "CASE entry_kind WHEN 'ci' THEN 'CI 发货计提' WHEN 'refund' THEN '退款冲减' WHEN 'signing_reversal' THEN '签约费冲回' END",
   signing_currency: "NULLIF(signing_currency,'')",
 };
@@ -97,7 +105,7 @@ function addSearch(conditions, args, query) {
   args.push(search, search, search, search);
 }
 
-export async function listEntries(db, {period, staff_id = "", kind = "", status = "", q = "", filters = {}, page = 1, size = 20} = {}) {
+export async function listEntries(db, {period, staff_id = "", kind = "", status = "", q = "", filters = {}, option, page = 1, size = 20} = {}) {
   monthCheck(period);
   const conditions = ["period=?"], args = [period];
   if (staff_id) { conditions.push("staff_id=?"); args.push(staff_id); }
@@ -106,7 +114,8 @@ export async function listEntries(db, {period, staff_id = "", kind = "", status 
   if (status === "review") conditions.push("issues<>'[]'");
   if (status === "accrued") conditions.push("issues='[]'");
   addSearch(conditions, args, q);
-  addListFilters(conditions, args, entryFields, filters);
+  addListFilters(conditions, args, entryFields, filters, option?.field);
+  if (option) return selectListOptions(db, {source: visible, conditions, args}, entryFields, option);
   return selectEntries(db, conditions, args, page, size);
 }
 
@@ -118,23 +127,24 @@ function noteAmountField(amount, currency, kind, extra = "1") {
 }
 
 const firstNoteLine = column => `(SELECT ${column} FROM refunds r WHERE r.note_key=n.note_key ORDER BY entry_kind,entry_id LIMIT 1)`;
+const noteMatch = "CASE WHEN matched_count=match_count THEN '全部匹配' WHEN matched_count>0 THEN '部分匹配' ELSE '未匹配' END";
+const noteStatus = `CASE WHEN settled_count=line_count THEN '已冲减' WHEN settled_count>0 THEN '部分冲减'
+  WHEN pending_fx THEN '待汇率' ELSE '待处理' END`;
 const noteFields = {
   document: `COALESCE(NULLIF(${firstNoteLine("cn_number")}, ''), '未提供信用单号')`,
-  occurred_at: dateText(firstNoteLine("occurred_at")),
+  occurred_at: dateField(firstNoteLine("occurred_at")),
   period: "period",
   refund_amount: noteAmountField("original_amount", "original_currency", "refund"),
-  match: `CASE WHEN matched_count=match_count THEN '全部匹配' WHEN matched_count>0 THEN '部分匹配' ELSE '未匹配' END
-    || ' ' || matched_count || ' / ' || match_count || ' 行'`,
-  status: `CASE WHEN settled_count=line_count THEN '已冲减' WHEN settled_count>0 THEN '部分冲减'
-    WHEN pending_fx THEN '待汇率' ELSE '待处理' END || CASE WHEN pending_fx AND settled_count>0 THEN ' 部分待汇率' ELSE '' END`,
+  match: {sql: `${noteMatch} || ' ' || matched_count || ' / ' || match_count || ' 行'`, option: noteMatch},
+  status: {sql: `${noteStatus} || CASE WHEN pending_fx AND settled_count>0 THEN ' 部分待汇率' ELSE '' END`, option: noteStatus},
   commission_amount: noteAmountField("commission_amount", "currency", "refund", "settled"),
   signing_fee: noteAmountField("signing_fee", "signing_currency", "signing_reversal", "settled"),
 };
 
-export async function listCreditNotes(db, {period, q = "", filters = {}, page = 1, size = 20}) {
+export async function listCreditNotes(db, {period, q = "", filters = {}, option, page = 1, size = 20}) {
   monthCheck(period);
   const conditions = [], args = [period, q.slice(0, 128)];
-  addListFilters(conditions, args, noteFields, filters);
+  addListFilters(conditions, args, noteFields, filters, option?.field);
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
   const scope = `WITH refunds AS (
     SELECT *, COALESCE('id:' || NULLIF(json_extract(data,'$.credit_note_id'),''),
@@ -154,12 +164,14 @@ export async function listCreditNotes(db, {period, q = "", filters = {}, page = 
       CASE WHEN COUNT(*) FILTER (WHERE entry_kind='refund') > 0 THEN SUM(matched) FILTER (WHERE entry_kind='refund')
         ELSE SUM(matched) END matched_count
     FROM refunds GROUP BY note_key HAVING MAX(instr(lower(COALESCE(cn_number,'')), lower(?))) > 0
-  ), filtered AS (
+  )`;
+  if (option) return selectListOptions(db, {scope, source: "notes n", conditions, args}, noteFields, option);
+  const filtered = `${scope}, filtered AS (
     SELECT * FROM notes n ${where}
   )`;
-  const total = Number((await one(db, `${scope} SELECT COUNT(*) count FROM filtered`, ...args))?.count || 0);
+  const total = Number((await one(db, `${filtered} SELECT COUNT(*) count FROM filtered`, ...args))?.count || 0);
   const pages = Math.ceil(total / size), current = pages ? Math.min(Math.max(1, page), pages) : 1;
-  const rows = await all(db, `${scope}, selected AS (
+  const rows = await all(db, `${filtered}, selected AS (
     SELECT * FROM filtered ORDER BY occurred_at DESC,note_key LIMIT ? OFFSET ?
   )
   SELECT r.*, ci.period original_accrual_period
@@ -190,14 +202,15 @@ export async function listCreditNotes(db, {period, q = "", filters = {}, page = 
   return {items: [...notes.values()], total, page: current, pages};
 }
 
-export async function listExceptions(db, {period, type = "", q = "", filters = {}, page = 1, size = 30} = {}) {
+export async function listExceptions(db, {period, type = "", q = "", filters = {}, option, page = 1, size = 30} = {}) {
   monthCheck(period);
   const conditions = ["period=?", "issues<>'[]'"], args = [period];
   if (type === "shipment") conditions.push("(entry_kind<>'ci' OR EXISTS (SELECT 1 FROM json_each(issues) WHERE value GLOB 'CI*' AND value NOT GLOB 'CI 门店*'))");
   if (type === "order") conditions.push("EXISTS (SELECT 1 FROM json_each(issues) WHERE value GLOB '*订单*' OR value GLOB '*SKU*' OR value GLOB '*首包*')");
   if (type === "staff") conditions.push("EXISTS (SELECT 1 FROM json_each(issues) WHERE value GLOB '*销售*' OR value GLOB '*费率*' OR value GLOB 'CI 门店*')");
   addSearch(conditions, args, q);
-  addListFilters(conditions, args, exceptionFields, filters);
+  addListFilters(conditions, args, exceptionFields, filters, option?.field);
+  if (option) return selectListOptions(db, {source: visible, conditions, args}, exceptionFields, option);
   return selectEntries(db, conditions, args, page, size);
 }
 

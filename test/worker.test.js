@@ -81,17 +81,18 @@ test("系统账号登录、后台鉴权、权限限制及账号停用", async ()
   assert.equal(loggedOut.status, 200);
   assert.equal((await get("/api/auth/session", adminCookie)).status, 401);
 });
-test("组合筛选作用于完整列表，退款金额按整张信用单匹配", async () => {
+test("组合筛选和联想作用于完整列表，退款金额按整张信用单匹配", async () => {
   const env = accountEnvironment(), period = "2026-11", timestamp = ms(11, 2);
   const admin = await signIn(env, ownerEmail, ownerPassword);
   const cookie = admin.headers.get("Set-Cookie").split(";")[0];
-  const get = async (route, filters = {}, page = 1) => {
-    const params = new URLSearchParams({period, filters: JSON.stringify(filters), page});
+  const get = async (route, filters = {}, page = 1, extra = {}) => {
+    const params = new URLSearchParams({period, filters: JSON.stringify(filters), page, ...extra});
     const result = await worker.fetch(new Request(origin + route + "?" + params, {headers: {Cookie: cookie}}), env);
     const data = await result.json();
     assert.equal(result.status, 200, JSON.stringify(data));
     return data;
   };
+  const suggest = (route, field, term = "", filters = {}) => get(route, filters, 2, {option_field: field, option_q: term});
   env.DB.prepare("INSERT INTO invoice_refresh(period,refreshed_at,completed_policy_version) VALUES(?,?,7)").bind(period,timestamp).run();
   const entry = env.DB.prepare(`INSERT INTO invoice_commission_entry
     (entry_id,entry_kind,period,occurred_at,source_id,commission_id,order_id,ci_no,staff_id,staff_name,currency,
@@ -121,12 +122,22 @@ test("组合筛选作用于完整列表，退款金额按整张信用单匹配",
   assert.deepEqual(matches.items.map(row => row.entry_id), ["ci-1", "ci-0"]);
   assert.equal((await get(accruals, {store: "特殊", currency: "USD"})).total, 0);
   assert.equal((await get(exceptions, {issues: "特殊异常", order: "ORDER-1", occurred_at: "2026-11-02"})).items[0].entry_id, "ci-1");
+  assert.deepEqual(await suggest(accruals, "store", "特", {store: {exact: "一般门店"}, currency: {exact: "EUR"}}),
+    {options: ["特殊门店"], more: false});
+  assert.deepEqual((await suggest(accruals, "document", "CI-1", {store: {exact: "特殊门店"}})).options, ["CI-1"]);
+  assert.equal((await suggest(accruals, "document")).more, true);
+  assert.equal((await get(accruals, {document: {exact: "CI-1"}, occurred_at: {exact: "2026-11-02"}})).total, 1);
+  assert.deepEqual((await suggest(exceptions, "issues", "特殊")).options, ["特殊异常"]);
+  assert.equal((await get(exceptions, {issues: {exact: "特殊异常"}})).total, 2);
 
   assert.ok((await get(refunds)).items.every(note => note.credit_note_no !== "CN-0"));
   const notes = await get(refunds, {refund_amount: "1,234.56 usd", commission_amount: "-23 EUR", match: "全部匹配", status: "已冲减"}, 2);
   assert.deepEqual([notes.page, notes.total, notes.items[0]?.lines.length], [1, 1, 2]);
   assert.equal((await get(refunds, {document: "CN-0", occurred_at: "2026-11-02", period})).items[0].credit_note_no, "CN-0");
   assert.equal((await get(refunds, {refund_amount: "1200", commission_amount: "-3 EUR"})).total, 0);
+  assert.deepEqual((await suggest(refunds, "refund_amount", "1,234", {match: {exact: "全部匹配"}})).options, ["1234.56 USD"]);
+  assert.deepEqual((await suggest(refunds, "match")).options, ["全部匹配"]);
+  assert.equal((await get(refunds, {refund_amount: {exact: "1234.56 USD"}, status: {exact: "已冲减"}})).total, 1);
 
   const audits = await get("/api/finance/audit", {action: "人员费率", target: "特殊", result: "指定备注"});
   assert.deepEqual(audits.items.map(row => JSON.parse(row.detail).index), [0]);
@@ -134,6 +145,9 @@ test("组合筛选作用于完整列表，退款金额按整张信用单匹配",
   const logs = await get("/api/admin/logs", {action: "手动同步", result: "成功", actor: "测试人员", time: "2026-11-02"});
   assert.deepEqual(logs.items.map(row => row.target), ["特殊"]);
   assert.equal(logs.has_more, false);
+  assert.deepEqual((await suggest("/api/finance/audit", "result", "备注")).options, ["指定备注"]);
+  assert.equal((await get("/api/finance/audit", {result: {exact: "指定备注"}})).items.length, 1);
+  assert.deepEqual((await suggest("/api/admin/logs", "result", "", {target: {exact: "特殊"}})).options, ["失败", "成功"]);
 });
 
 const ref = _id => ({_id});

@@ -64,21 +64,38 @@ const state = {trend: [], tab: "dashboard", period: null, meta: {staff: [], peri
 const listRequests = {};
 const isAccrualView = view => state.tab === "accruals" && state.accrualView === view;
 const historyFields = {time: "时间", action: "操作", actor: "执行者", target: "对象", result: "结果"};
+const listSources = {
+  accruals: {path: "/api/finance/accruals", context: () => ({period: state.period, staff_id: $("#accrualStaff").value,
+    kind: $("#accrualKind").value, status: $("#accrualState").value, q: $("#accrualSearch").value.trim()})},
+  refunds: {path: "/api/finance/credit-notes", context: () => ({period: state.period, q: $("#refundSearch").value.trim()})},
+  exceptions: {path: "/api/finance/exceptions", context: () => ({period: state.period, type: $("#exceptionType").value,
+    q: $("#exceptionSearch").value.trim()})},
+  audit: {path: "/api/finance/audit"},
+  logs: {path: "/api/admin/logs"},
+};
+function listApi(list, params, signal) {
+  const source = listSources[list];
+  return api(`${source.path}?${qs({...source.context?.(), ...params})}`, {signal});
+}
+function remoteFilters(list, table, fields, onChange) {
+  return createListFilters($(table), fields, onChange, (field, q, signal) =>
+    listApi(list, {option_field: field, option_q: q, filters: filtersParam(list)}, signal));
+}
 const listFilters = {
-  accruals: createListFilters($("#accrualsTable"), {
+  accruals: remoteFilters("accruals", "#accrualsTable", {
     document: "CI / 单据", occurred_at: "单据日期", shipped_at: "发货日期", order: "订单号", store: "门店", staff: "销售",
     order_kind: "首复购", base_amount: "计佣基数", commission_amount: "商品计提", signing_fee: "签约费", currency: "结算币种",
     rate: "费率", status: "状态", issues: "异常原因", entry_kind: "记录类型", signing_currency: "签约费币种",
   }, () => { state.accrualPage = 1; if (isAccrualView("entries")) guard(loadAccruals); }),
-  refunds: createListFilters($("#refundTable"), {
+  refunds: remoteFilters("refunds", "#refundTable", {
     document: "信用单号", occurred_at: "信用单创建时间", period: "冲减月份", refund_amount: "退款原币金额",
     match: "原计提匹配", status: "冲减状态", commission_amount: "商品佣金冲减", signing_fee: "签约费冲回",
   }, () => { state.refundPage = 1; if (isAccrualView("refunds")) guard(loadRefunds); }),
-  exceptions: createListFilters($("#exceptionsTable"), {
+  exceptions: remoteFilters("exceptions", "#exceptionsTable", {
     order: "订单号", document: "CI / 单据", staff: "销售", issues: "异常原因", occurred_at: "单据日期",
   }, () => { state.exceptionPage = 1; if (state.tab === "exceptions") guard(loadExceptions); }),
-  audit: createListFilters($("#auditTable"), historyFields, () => { if (state.tab === "audit") guard(() => loadAdminHistory("audit")); }),
-  logs: createListFilters($("#logTable"), historyFields, () => { if (state.tab === "logs") guard(() => loadAdminHistory("logs")); }),
+  audit: remoteFilters("audit", "#auditTable", historyFields, () => { if (state.tab === "audit") guard(() => loadAdminHistory("audit")); }),
+  logs: remoteFilters("logs", "#logTable", historyFields, () => { if (state.tab === "logs") guard(() => loadAdminHistory("logs")); }),
 };
 
 function filtersParam(list) {
@@ -184,7 +201,7 @@ async function saveAccountForm(form) {
 async function loadAdminHistory(tab, page = 1) {
   const isAudit = tab === "audit";
   const {filters, current} = startListRequest(tab);
-  const {items, has_more} = await api(`${isAudit ? "/api/finance/audit" : "/api/admin/logs"}?${qs({page, filters})}`);
+  const {items, has_more} = await listApi(tab, {page, filters});
   if (state.tab !== tab || !current()) return;
   const rows = items.map(item => {
     const action = isAudit ? AUDIT_NAMES[item.entity_type] : EVENT_NAMES[item.action];
@@ -270,10 +287,9 @@ function renderTrend() {
 }
 
 async function loadAccruals() {
-  const period = state.period, requested = state.accrualPage, staff = $("#accrualStaff").value, kind = $("#accrualKind").value;
-  const status = $("#accrualState").value, q = $("#accrualSearch").value.trim();
+  const period = state.period;
   const {filters, current} = startListRequest("accruals");
-  const data = await api("/api/finance/accruals?" + qs({period, page: requested, staff_id: staff, kind, status, q, filters}));
+  const data = await listApi("accruals", {page: state.accrualPage, filters});
   if (!isAccrualView("entries") || state.period !== period || !current()) return;
   state.accrualPage = data.page; state.accrualPages = data.pages;
   const items = registerRows(data.items);
@@ -340,9 +356,8 @@ function refundNoteRow(note) {
 
 async function loadRefunds() {
   const period = state.period;
-  const q = $("#refundSearch").value.trim();
   const {filters, current} = startListRequest("refunds");
-  const data = await api("/api/finance/credit-notes?" + qs({period, q, page: state.refundPage, filters}));
+  const data = await listApi("refunds", {page: state.refundPage, filters});
   if (!isAccrualView("refunds") || state.period !== period || !current()) return;
   state.refundPage = data.page;
   state.refundNotes = new Map(data.items.map(note => [note.key, note]));
@@ -445,9 +460,9 @@ async function exportPeriod() {
 }
 
 async function loadExceptions() {
-  const period = state.period, page = state.exceptionPage, type = $("#exceptionType").value, q = $("#exceptionSearch").value.trim();
+  const period = state.period, {type, q} = listSources.exceptions.context();
   const {filters, current} = startListRequest("exceptions");
-  const data = await api(`/api/finance/exceptions?${qs({period, page, type, q, filters})}`);
+  const data = await listApi("exceptions", {page: state.exceptionPage, filters});
   if (state.tab !== "exceptions" || state.period !== period || !current()) return;
   state.exceptionPage = data.page; state.exceptionPages = data.pages; state.exceptionTotal = data.total;
   const items = registerRows(data.items);

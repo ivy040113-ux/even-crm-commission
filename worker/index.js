@@ -4,7 +4,7 @@ import brandIcon from "../web/even-realities-icon.png";
 import { AppError, configured, currentMonth, invoiceInfoObject, makeCRM, monthCheck, relativeMonth } from "./crm.js";
 import { configuredPeople, one, rules, saveRefundAlias, saveReview, saveSkuRule, saveStaffRule, staffRuleHistory } from "./rules.js";
 import { commissionDetail, entriesForPeriod, listCreditNotes, listEntries, listExceptions, monthlyTrend, overview } from "./ledger.js";
-import { listAdminHistory, readListFilters } from "./list-filters.js";
+import { listAdminHistory, readListFilters, readListOption } from "./list-filters.js";
 import { advanceFinanceSync, defaultPeriod, refreshInfo, refreshPeriod, requestMonth } from "./refresh.js";
 import { monthQuotes, saveMonthQuotes } from "./fx.js";
 import { KIT_POLICY, starterKitTemplates } from "./starter-kit.js";
@@ -118,7 +118,7 @@ export default {
         return response(await saveAccount(env, user, await request.json()));
       }
       if ((path === "/api/admin/logs" || path === "/api/finance/audit") && method === "GET") {
-        return response(await listAdminHistory(env.DB, path === "/api/finance/audit", page(url), readListFilters(url)));
+        return response(await listAdminHistory(env.DB, path === "/api/finance/audit", page(url), readListFilters(url), readListOption(url)));
       }
       if (path === "/api/admin/month-end-quotes") {
         if (method === "GET") return response(await monthQuotes(env.DB, periodOf(url)));
@@ -159,27 +159,25 @@ export default {
         return response({months: await monthlyTrend(env.DB, periodOf(url))});
       }
       if (path === "/api/finance/accruals" && method === "GET") {
-        const period = periodOf(url), refreshed = await refreshInfo(env.DB, period), q = url.searchParams;
+        const period = periodOf(url), q = url.searchParams, option = readListOption(url);
         const result = await listEntries(env.DB, {period, staff_id: q.get("staff_id") || "", kind: q.get("kind") || "",
-          status: q.get("status") || "", q: q.get("q")?.trim() || "", filters: readListFilters(url), page: page(url), size: 20});
-        return response({...result, refreshed});
+          status: q.get("status") || "", q: q.get("q")?.trim() || "", filters: readListFilters(url), option, page: page(url), size: 20});
+        return response(option ? result : {...result, refreshed: await refreshInfo(env.DB, period)});
       }
       if (path === "/api/finance/credit-notes" && method === "GET") {
-        const period = periodOf(url);
-        const [result, refreshed] = await Promise.all([
-          listCreditNotes(env.DB, {period, q: url.searchParams.get("q")?.trim() || "", filters: readListFilters(url), page: page(url)}),
-          refreshInfo(env.DB, period),
-        ]);
-        return response({...result, refreshed});
+        const period = periodOf(url), option = readListOption(url);
+        const result = await listCreditNotes(env.DB, {period, q: url.searchParams.get("q")?.trim() || "",
+          filters: readListFilters(url), option, page: page(url)});
+        return response(option ? result : {...result, refreshed: await refreshInfo(env.DB, period)});
       }
       if (path.startsWith("/api/finance/commissions/") && method === "GET") {
         return response(await commissionDetail(env.DB, decodeURIComponent(path.slice("/api/finance/commissions/".length))));
       }
       if (path === "/api/finance/exceptions" && method === "GET") {
-        const period = periodOf(url), refreshed = await refreshInfo(env.DB, period);
+        const period = periodOf(url), option = readListOption(url);
         const result = await listExceptions(env.DB, {period, type: url.searchParams.get("type") || "", q: url.searchParams.get("q")?.trim() || "",
-          filters: readListFilters(url), page: page(url), size: 30});
-        return response({...result, refreshed});
+          filters: readListFilters(url), option, page: page(url), size: 30});
+        return response(option ? result : {...result, refreshed: await refreshInfo(env.DB, period)});
       }
       if (path === "/api/finance/export" && method === "GET") {
         const period = periodOf(url);
