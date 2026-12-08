@@ -81,6 +81,61 @@ test("系统账号登录、后台鉴权、权限限制及账号停用", async ()
   assert.equal(loggedOut.status, 200);
   assert.equal((await get("/api/auth/session", adminCookie)).status, 401);
 });
+test("组合筛选作用于完整列表，退款金额按整张信用单匹配", async () => {
+  const env = accountEnvironment(), period = "2026-11", timestamp = ms(11, 2);
+  const admin = await signIn(env, ownerEmail, ownerPassword);
+  const cookie = admin.headers.get("Set-Cookie").split(";")[0];
+  const get = async (route, filters = {}, page = 1) => {
+    const params = new URLSearchParams({period, filters: JSON.stringify(filters), page});
+    const result = await worker.fetch(new Request(origin + route + "?" + params, {headers: {Cookie: cookie}}), env);
+    const data = await result.json();
+    assert.equal(result.status, 200, JSON.stringify(data));
+    return data;
+  };
+  env.DB.prepare("INSERT INTO invoice_refresh(period,refreshed_at,completed_policy_version) VALUES(?,?,7)").bind(period,timestamp).run();
+  const entry = env.DB.prepare(`INSERT INTO invoice_commission_entry
+    (entry_id,entry_kind,period,occurred_at,source_id,commission_id,order_id,ci_no,staff_id,staff_name,currency,
+      base_amount,rate,commission_amount,issues,data,updated_at)
+    VALUES(?,?,?,?,'source','ledger',?,?,'sales','测试销售','EUR',1234.56,.1,?,?,?,?)`);
+  const log = env.DB.prepare("INSERT INTO system_event(created_at,action,actor,target,result) VALUES(?,'manual_sync','测试人员',?,?)");
+  const audit = env.DB.prepare("INSERT INTO audit(created_at,entity_type,action,actor,entity_id,detail) VALUES(?,'staff','upsert','测试人员',?,?)");
+  const addRefund = (id, index, occurred, base, commission) => {
+    entry.bind(id,"refund",period,occurred,"ORDER-" + index,"CI-0",commission,"[]",
+      JSON.stringify({credit_note_id: "note-" + index, cn_no: "CN-" + index, original_ci_entry_id: "ci-0",
+        refund_amount: base, fx: {original_currency: "USD"}}),occurred).run();
+  };
+  for (let index = 0; index < 56; index++) {
+    const occurred = timestamp + index * 1000, marker = index < 2 ? "特殊" : "一般";
+    entry.bind("ci-" + index,"ci",period,occurred,"ORDER-" + index,"CI-" + index,123.456,JSON.stringify([marker + "异常"]),
+      JSON.stringify({store_name: marker + "门店", shipped_at: timestamp}),occurred).run();
+    addRefund("cn-" + index, index, occurred, index ? 50 : 1200, -20);
+    log.bind(occurred,marker,index ? "error" : "success").run();
+    audit.bind(occurred,marker,JSON.stringify({index, note: index ? "普通" : "指定备注"})).run();
+  }
+  addRefund("cn-0-extra", 0, timestamp, 34.56, -3);
+
+  const accruals = "/api/finance/accruals", refunds = "/api/finance/credit-notes", exceptions = "/api/finance/exceptions";
+  assert.ok((await get(accruals)).items.every(row => row.ci_no !== "CI-1"));
+  const matches = await get(accruals, {store: "特殊", staff: "测试销售", currency: "eur", base_amount: "1,234.56", rate: "10%", shipped_at: "2026/11/2"}, 2);
+  assert.deepEqual([matches.page, matches.pages, matches.total], [1, 1, 2]);
+  assert.deepEqual(matches.items.map(row => row.entry_id), ["ci-1", "ci-0"]);
+  assert.equal((await get(accruals, {store: "特殊", currency: "USD"})).total, 0);
+  assert.equal((await get(exceptions, {issues: "特殊异常", order: "ORDER-1", occurred_at: "2026-11-02"})).items[0].entry_id, "ci-1");
+
+  assert.ok((await get(refunds)).items.every(note => note.credit_note_no !== "CN-0"));
+  const notes = await get(refunds, {refund_amount: "1,234.56 usd", commission_amount: "-23 EUR", match: "全部匹配", status: "已冲减"}, 2);
+  assert.deepEqual([notes.page, notes.total, notes.items[0]?.lines.length], [1, 1, 2]);
+  assert.equal((await get(refunds, {document: "CN-0", occurred_at: "2026-11-02", period})).items[0].credit_note_no, "CN-0");
+  assert.equal((await get(refunds, {refund_amount: "1200", commission_amount: "-3 EUR"})).total, 0);
+
+  const audits = await get("/api/finance/audit", {action: "人员费率", target: "特殊", result: "指定备注"});
+  assert.deepEqual(audits.items.map(row => JSON.parse(row.detail).index), [0]);
+  assert.equal(audits.has_more, false);
+  const logs = await get("/api/admin/logs", {action: "手动同步", result: "成功", actor: "测试人员", time: "2026-11-02"});
+  assert.deepEqual(logs.items.map(row => row.target), ["特殊"]);
+  assert.equal(logs.has_more, false);
+});
+
 const ref = _id => ({_id});
 const output = data => Response.json({code: 0, data});
 const readValue = value => value && typeof value === "object" && !Array.isArray(value) ? value._id : value;

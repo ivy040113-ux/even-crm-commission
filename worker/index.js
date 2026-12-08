@@ -2,8 +2,9 @@ import assets from "site-assets";
 import brandLogo from "../web/even-realities.png";
 import brandIcon from "../web/even-realities-icon.png";
 import { AppError, configured, currentMonth, invoiceInfoObject, makeCRM, monthCheck, relativeMonth } from "./crm.js";
-import { all, configuredPeople, one, rules, saveRefundAlias, saveReview, saveSkuRule, saveStaffRule, staffRuleHistory } from "./rules.js";
+import { configuredPeople, one, rules, saveRefundAlias, saveReview, saveSkuRule, saveStaffRule, staffRuleHistory } from "./rules.js";
 import { commissionDetail, entriesForPeriod, listCreditNotes, listEntries, listExceptions, monthlyTrend, overview } from "./ledger.js";
+import { listAdminHistory, readListFilters } from "./list-filters.js";
 import { advanceFinanceSync, defaultPeriod, refreshInfo, refreshPeriod, requestMonth } from "./refresh.js";
 import { monthQuotes, saveMonthQuotes } from "./fx.js";
 import { KIT_POLICY, starterKitTemplates } from "./starter-kit.js";
@@ -23,6 +24,7 @@ const staticFiles = {
   "/login": {body: assets["login.html"], type: "text/html; charset=utf-8"},
   "/login.js": {body: assets["login.js"], type: "application/javascript; charset=utf-8"},
   "/app.js": {body: assets["app.js"], type: "application/javascript; charset=utf-8"},
+  "/list-filters.js": {body: assets["list-filters.js"], type: "application/javascript; charset=utf-8"},
   "/styles.css": {body: assets["styles.css"], type: "text/css; charset=utf-8"},
   "/even-realities.png": {body: brandLogo, type: "image/png"},
   "/even-realities-icon.png": {body: brandIcon, type: "image/png"},
@@ -115,10 +117,8 @@ export default {
         if (method === "GET") return response({items: await listAccounts(env.DB)});
         return response(await saveAccount(env, user, await request.json()));
       }
-      if (path === "/api/admin/logs" && method === "GET") {
-        const p = page(url);
-        const rows = await all(env.DB, "SELECT * FROM system_event ORDER BY id DESC LIMIT 51 OFFSET ?", (p - 1) * 50);
-        return response({items: rows.slice(0, 50), has_more: rows.length > 50});
+      if ((path === "/api/admin/logs" || path === "/api/finance/audit") && method === "GET") {
+        return response(await listAdminHistory(env.DB, path === "/api/finance/audit", page(url), readListFilters(url)));
       }
       if (path === "/api/admin/month-end-quotes") {
         if (method === "GET") return response(await monthQuotes(env.DB, periodOf(url)));
@@ -161,13 +161,13 @@ export default {
       if (path === "/api/finance/accruals" && method === "GET") {
         const period = periodOf(url), refreshed = await refreshInfo(env.DB, period), q = url.searchParams;
         const result = await listEntries(env.DB, {period, staff_id: q.get("staff_id") || "", kind: q.get("kind") || "",
-          status: q.get("status") || "", q: q.get("q")?.trim() || "", page: page(url), size: 20});
+          status: q.get("status") || "", q: q.get("q")?.trim() || "", filters: readListFilters(url), page: page(url), size: 20});
         return response({...result, refreshed});
       }
       if (path === "/api/finance/credit-notes" && method === "GET") {
         const period = periodOf(url);
         const [result, refreshed] = await Promise.all([
-          listCreditNotes(env.DB, {period, q: url.searchParams.get("q")?.trim() || "", page: page(url)}),
+          listCreditNotes(env.DB, {period, q: url.searchParams.get("q")?.trim() || "", filters: readListFilters(url), page: page(url)}),
           refreshInfo(env.DB, period),
         ]);
         return response({...result, refreshed});
@@ -177,7 +177,8 @@ export default {
       }
       if (path === "/api/finance/exceptions" && method === "GET") {
         const period = periodOf(url), refreshed = await refreshInfo(env.DB, period);
-        const result = await listExceptions(env.DB, {period, type: url.searchParams.get("type") || "", q: url.searchParams.get("q")?.trim() || "", page: page(url), size: 30});
+        const result = await listExceptions(env.DB, {period, type: url.searchParams.get("type") || "", q: url.searchParams.get("q")?.trim() || "",
+          filters: readListFilters(url), page: page(url), size: 30});
         return response({...result, refreshed});
       }
       if (path === "/api/finance/export" && method === "GET") {
@@ -201,12 +202,6 @@ export default {
         const data = await rules(crm, env.DB);
         return response({items: Object.entries(data.refundAliases).flatMap(([refund_sku, values]) => values.map(crm_sku => ({refund_sku, crm_sku})))});
       }
-      if (path === "/api/finance/audit" && method === "GET") {
-        const p = page(url);
-        const rows = await all(env.DB, "SELECT * FROM audit ORDER BY id DESC LIMIT 51 OFFSET ?", (p - 1) * 50);
-        return response({items: rows.slice(0, 50), has_more: rows.length > 50});
-      }
-
       const body = method === "POST" ? await request.json() : null;
       if (path === "/api/finance/rules/staff" && method === "POST") return response(await saveStaffRule(crm, env.DB, user, body));
       if (path === "/api/finance/rules/skus" && method === "POST") return response(await saveSkuRule(crm, env.DB, user, body));

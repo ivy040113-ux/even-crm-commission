@@ -6,7 +6,7 @@ const assetPlugin = {
   setup(build) {
     build.onResolve({ filter: /^site-assets$/ }, ({ path }) => ({ path, namespace: 'site-assets' }));
     build.onLoad({ filter: /.*/, namespace: 'site-assets' }, async () => {
-      const names = ['index.html', 'login.html', 'login.js', 'app.js', 'styles.css'];
+      const names = ['index.html', 'login.html', 'login.js', 'app.js', 'list-filters.js', 'styles.css'];
       const contents = await Promise.all(names.map(name => readFile('web/' + name, 'utf8')));
       return {
         contents: 'export default ' + JSON.stringify(Object.fromEntries(names.map((name, index) => [name, contents[index]]))),

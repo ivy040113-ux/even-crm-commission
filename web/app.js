@@ -1,4 +1,6 @@
 /* 发票佣金计提：所有金额和异常均来自同源计提 API。 */
+import { createListFilters, updateLocalList } from "/list-filters.js";
+
 const $ = selector => document.querySelector(selector);
 const $$ = selector => Array.from(document.querySelectorAll(selector));
 const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]));
@@ -32,6 +34,7 @@ function emptyRow(columns, text = "暂无数据") { return `<tr><td colspan="${c
 function openDrawer(title, html) {
   $("#drawerTitle").textContent = title;
   $("#drawerBody").innerHTML = html;
+  $$("#drawerBody table").forEach(updateLocalList);
   $("#drawerOverlay").classList.remove("hidden");
   $("#detailDrawer").classList.remove("hidden");
 }
@@ -56,8 +59,38 @@ let statusTimer;
 let periodObserver = 0;
 const manualRefreshes = new Set();
 const state = {trend: [], tab: "dashboard", period: null, meta: {staff: [], periods: []}, accrualPage: 1, accrualPages: 0,
-  accrualView: "entries", refundPage: 1, refundRequest: 0, refundNotes: new Map(),
+  accrualView: "entries", refundPage: 1, refundNotes: new Map(),
   exceptionPage: 1, exceptionPages: 0, rowMap: new Map(), staffRules: [], staffDirectory: [], skuRules: []};
+const listRequests = {};
+const isAccrualView = view => state.tab === "accruals" && state.accrualView === view;
+const historyFields = {time: "时间", action: "操作", actor: "执行者", target: "对象", result: "结果"};
+const listFilters = {
+  accruals: createListFilters($("#accrualsTable"), {
+    document: "CI / 单据", occurred_at: "单据日期", shipped_at: "发货日期", order: "订单号", store: "门店", staff: "销售",
+    order_kind: "首复购", base_amount: "计佣基数", commission_amount: "商品计提", signing_fee: "签约费", currency: "结算币种",
+    rate: "费率", status: "状态", issues: "异常原因", entry_kind: "记录类型", signing_currency: "签约费币种",
+  }, () => { state.accrualPage = 1; if (isAccrualView("entries")) guard(loadAccruals); }),
+  refunds: createListFilters($("#refundTable"), {
+    document: "信用单号", occurred_at: "信用单创建时间", period: "冲减月份", refund_amount: "退款原币金额",
+    match: "原计提匹配", status: "冲减状态", commission_amount: "商品佣金冲减", signing_fee: "签约费冲回",
+  }, () => { state.refundPage = 1; if (isAccrualView("refunds")) guard(loadRefunds); }),
+  exceptions: createListFilters($("#exceptionsTable"), {
+    order: "订单号", document: "CI / 单据", staff: "销售", issues: "异常原因", occurred_at: "单据日期",
+  }, () => { state.exceptionPage = 1; if (state.tab === "exceptions") guard(loadExceptions); }),
+  audit: createListFilters($("#auditTable"), historyFields, () => { if (state.tab === "audit") guard(() => loadAdminHistory("audit")); }),
+  logs: createListFilters($("#logTable"), historyFields, () => { if (state.tab === "logs") guard(() => loadAdminHistory("logs")); }),
+};
+
+function filtersParam(list) {
+  const values = listFilters[list]();
+  return Object.keys(values).length ? JSON.stringify(values) : "";
+}
+
+function startListRequest(list) {
+  const filters = filtersParam(list), request = Symbol();
+  listRequests[list] = request;
+  return {filters, current: () => listRequests[list] === request && filtersParam(list) === filters};
+}
 
 function registerRows(rows) {
   const normalized = (rows || []).map(row => ({...row, issues: row.issues || [], data: row.data || {}}));
@@ -126,6 +159,7 @@ async function loadAccounts() {
     <td><button class="btn btn-mini" data-action="edit-account" data-email="${esc(account.email)}">编辑</button></td></tr>`).join("");
   $("#accountTable").innerHTML = `<thead><tr><th>邮箱</th><th>角色</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead>
     <tbody>${rows || emptyRow(5)}</tbody>`;
+  updateLocalList($("#accountTable"));
 }
 
 function openAccount(account) {
@@ -149,8 +183,9 @@ async function saveAccountForm(form) {
 
 async function loadAdminHistory(tab, page = 1) {
   const isAudit = tab === "audit";
-  const {items, has_more} = await api(`${isAudit ? "/api/finance/audit" : "/api/admin/logs"}?page=${page}`);
-  if (state.tab !== tab) return;
+  const {filters, current} = startListRequest(tab);
+  const {items, has_more} = await api(`${isAudit ? "/api/finance/audit" : "/api/admin/logs"}?${qs({page, filters})}`);
+  if (state.tab !== tab || !current()) return;
   const rows = items.map(item => {
     const action = isAudit ? AUDIT_NAMES[item.entity_type] : EVENT_NAMES[item.action];
     const target = isAudit ? item.entity_id : item.target;
@@ -162,7 +197,7 @@ async function loadAdminHistory(tab, page = 1) {
       <td>${esc(target || "—")}</td><td>${detail}</td></tr>`;
   }).join("");
   $(isAudit ? "#auditTable" : "#logTable").innerHTML = `<thead><tr><th>时间</th><th>操作</th><th>执行者</th><th>对象</th><th>结果</th></tr></thead>
-    <tbody>${rows || emptyRow(5)}</tbody>`;
+    <tbody>${rows || emptyRow(5, filters ? "暂无匹配记录" : "暂无数据")}</tbody>`;
   $(isAudit ? "#auditPager" : "#logPager").innerHTML =
     `<button class="btn btn-mini" data-action="admin-history" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>上一页</button>
     <span class="muted">第 ${page} 页</span>
@@ -202,6 +237,7 @@ async function loadDashboard() {
   $("#dashboardStaff").innerHTML = `<thead><tr><th>销售</th><th>结算币种</th><th class="num">CI 数</th><th class="num">订单数</th><th class="num">计佣基数</th>
     <th class="num">商品计提</th><th class="num">退款冲减</th><th class="num">签约费净额</th><th class="num">净计提</th><th class="num">待复核</th></tr></thead>
     <tbody>${rows || emptyRow(10, data.refreshed.ready ? "本月暂无计提记录" : "正在读取本月计提…")}</tbody>`;
+  updateLocalList($("#dashboardStaff"));
   await loadTrend(period);
 }
 
@@ -236,8 +272,9 @@ function renderTrend() {
 async function loadAccruals() {
   const period = state.period, requested = state.accrualPage, staff = $("#accrualStaff").value, kind = $("#accrualKind").value;
   const status = $("#accrualState").value, q = $("#accrualSearch").value.trim();
-  const data = await api("/api/finance/accruals?" + qs({period, page: requested, staff_id: staff, kind, status, q}));
-  if (state.period !== period || state.accrualPage !== requested || $("#accrualStaff").value !== staff || $("#accrualKind").value !== kind || $("#accrualState").value !== status || $("#accrualSearch").value.trim() !== q) return;
+  const {filters, current} = startListRequest("accruals");
+  const data = await api("/api/finance/accruals?" + qs({period, page: requested, staff_id: staff, kind, status, q, filters}));
+  if (!isAccrualView("entries") || state.period !== period || !current()) return;
   state.accrualPage = data.page; state.accrualPages = data.pages;
   const items = registerRows(data.items);
   $("#accrualCount").textContent = `${data.refreshed.ready ? "共" : "已读取"} ${data.total} 条`;
@@ -302,11 +339,11 @@ function refundNoteRow(note) {
 }
 
 async function loadRefunds() {
-  const request = ++state.refundRequest;
   const period = state.period;
   const q = $("#refundSearch").value.trim();
-  const data = await api("/api/finance/credit-notes?" + qs({period, q, page: state.refundPage}));
-  if (request !== state.refundRequest || state.period !== period || state.tab !== "accruals" || state.accrualView !== "refunds") return;
+  const {filters, current} = startListRequest("refunds");
+  const data = await api("/api/finance/credit-notes?" + qs({period, q, page: state.refundPage, filters}));
+  if (!isAccrualView("refunds") || state.period !== period || !current()) return;
   state.refundPage = data.page;
   state.refundNotes = new Map(data.items.map(note => [note.key, note]));
   $("#refundCount").textContent = `共 ${data.total} 单`;
@@ -409,9 +446,10 @@ async function exportPeriod() {
 
 async function loadExceptions() {
   const period = state.period, page = state.exceptionPage, type = $("#exceptionType").value, q = $("#exceptionSearch").value.trim();
-  const data = await api(`/api/finance/exceptions?${qs({period, page, type, q})}`);
-  if (state.period !== period || state.exceptionPage !== page || $("#exceptionType").value !== type || $("#exceptionSearch").value.trim() !== q) return;
-  state.exceptionPages = data.pages; state.exceptionTotal = data.total;
+  const {filters, current} = startListRequest("exceptions");
+  const data = await api(`/api/finance/exceptions?${qs({period, page, type, q, filters})}`);
+  if (state.tab !== "exceptions" || state.period !== period || !current()) return;
+  state.exceptionPage = data.page; state.exceptionPages = data.pages; state.exceptionTotal = data.total;
   const items = registerRows(data.items);
   $("#exceptionsCount").textContent = `${data.refreshed.ready ? "共" : "已发现"} ${data.total} 条`;
   $("#exceptionsPage").textContent = `第 ${data.pages ? data.page : 0} / ${data.pages} 页`;
@@ -420,7 +458,8 @@ async function loadExceptions() {
   setStatus("#exceptionFreshness", data.refreshed);
   const rows = items.map(row => `<tr><td><button class="btn btn-mini" data-action="open-entry" data-id="${esc(row.entry_id)}">${esc(row.order_name || row.order_id)}</button><div class="tiny">${esc(row.ci_no || row.data.cn_no || "—")}</div></td>
     <td>${esc(row.staff_name || "—")}</td><td><details class="issue-details"><summary>${row.issues.length} 项原因</summary><ul>${row.issues.map(issue => `<li>${esc(issue)}</li>`).join("")}</ul></details></td><td>${dateTime(row.occurred_at)}</td></tr>`).join("");
-  $("#exceptionsTable").innerHTML = `<thead><tr><th>订单 / 单据</th><th>销售</th><th>异常原因</th><th>单据日期</th></tr></thead><tbody>${rows || emptyRow(4, data.refreshed.ready ? "本月暂无异常" : "等待更多数据…")}</tbody>`;
+  const empty = type || q || filters ? "暂无匹配记录" : data.refreshed.ready ? "本月暂无异常" : "等待更多数据…";
+  $("#exceptionsTable").innerHTML = `<thead><tr><th>订单 / 单据</th><th>销售</th><th>异常原因</th><th>单据日期</th></tr></thead><tbody>${rows || emptyRow(4, empty)}</tbody>`;
 }
 
 async function loadStaffRules() {
@@ -431,6 +470,7 @@ async function loadStaffRules() {
     <td><span class="tag ${rule.configured ? "ok" : ""}">${rule.configured ? "已配置" : "预置规则"}</span></td>
     <td><div class="row-actions"><button class="btn btn-mini" data-action="edit-staff-rule" data-id="${esc(rule.staff_id)}">编辑</button><button class="btn btn-mini" data-action="staff-rule-history" data-id="${esc(rule.staff_id)}">变更记录</button></div></td></tr>`).join("");
   $("#staffRulesTable").innerHTML = `<thead><tr><th>销售</th><th class="num">首包比例</th><th class="num">Reorder 比例</th><th>结算币种</th><th class="num">签约费</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows || emptyRow(7)}</tbody>`;
+  updateLocalList($("#staffRulesTable"));
 }
 function openStaffRule(rule) {
   const current = rule || {}, configured = new Set(state.staffRules.map(item => item.staff_id));
@@ -494,6 +534,7 @@ async function loadSkuRules() {
     <td><select class="input" data-sku-index="${index}"><option value="1" ${rule.commissionable ? "selected" : ""}>计佣</option><option value="0" ${!rule.commissionable ? "selected" : ""}>不计佣</option></select></td>
     <td class="wrap">${esc(rule.note || "")}</td><td><button class="btn btn-mini" data-action="save-sku" data-index="${index}">保存</button></td></tr>`).join("");
   $("#skuRulesTable").innerHTML = `<thead><tr><th>SKU / 前缀</th><th>匹配</th><th>分类</th><th>首包角色</th><th>计佣</th><th>说明</th><th>操作</th></tr></thead><tbody>${rows}</tbody>`;
+  updateLocalList($("#skuRulesTable"));
 }
 async function saveSku(index) {
   const rule = state.skuRules[index], select = $(`[data-sku-index="${index}"]`);
@@ -501,16 +542,19 @@ async function saveSku(index) {
   toast("SKU 规则已保存"); await loadSkuRules();
 }
 async function loadKits() {
+  if ($("#kitRules table")) return;
   const data = await api("/api/finance/rules/kits");
   const renderRow = ([sku, qty]) => `<tr><td>${esc(sku)}</td><td class="num">${fmt(qty, 0)}</td></tr>`;
   const alternative = [data.brochure.skus.join(" / ") + "（任选）", data.brochure.quantity];
   $("#kitRules").innerHTML = `<div class="kit-grid">
     ${Object.entries(data.templates).map(([name, skus]) => `<div class="drawer-section"><h3>${esc(name)}</h3><div class="table-wrap"><table><thead><tr><th>SKU</th><th class="num">数量</th></tr></thead><tbody>${Object.entries(skus).map(renderRow).join("")}${renderRow(alternative)}</tbody></table></div></div>`).join("")}</div>`;
+  $$("#kitRules table").forEach(updateLocalList);
 }
 async function loadAliases() {
   const data = await api("/api/finance/rules/refund-aliases");
   const rows = data.items.map(item => `<tr><td class="strong">${esc(item.refund_sku)}</td><td>${esc(item.crm_sku)}</td></tr>`).join("");
   $("#aliasRulesTable").innerHTML = `<thead><tr><th>退款旧 SKU</th><th>CRM 商品 SKU</th></tr></thead><tbody>${rows || emptyRow(2)}</tbody>`;
+  updateLocalList($("#aliasRulesTable"));
 }
 async function saveAlias(form) {
   const data = Object.fromEntries(new FormData(form).entries());

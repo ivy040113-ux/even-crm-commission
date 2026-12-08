@@ -64,6 +64,24 @@ textarea.input { width: 100%; min-height: 70px; resize: vertical; }
 .filters { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-bottom: 13px; }
 .search-input { width: min(300px, 100%); }
 .filter-result { margin-left: auto; color: var(--muted); font-size: 11px; }
+.field-filters, .field-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.field-filters { margin: 8px 0 12px; }
+.field-filters [hidden], .list-pager[hidden] { display: none; }
+.field-add { font-size: 14px; }
+.field-picker { position: relative; }
+.field-menu { position: absolute; top: calc(100% + 5px); left: 0; z-index: 5; width: min(260px, calc(100vw - 60px)); padding: 8px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--panel); box-shadow: 0 6px 20px rgba(0, 0, 0, .13); }
+.field-menu .input { width: 100%; min-width: 0; font-size: 14px; }
+.field-options { display: grid; max-height: 235px; margin-top: 5px; overflow: auto; }
+.field-options button { padding: 7px 9px; border: 0; border-radius: 5px; background: var(--panel); color: var(--text); text-align: left; }
+.field-options button:hover, .field-options button:focus-visible { background: var(--surface); }
+.field-options button:focus-visible { outline-offset: -2px; }
+.field-empty { margin: 7px 5px 3px; color: var(--muted); }
+.field-chip { display: flex; align-items: center; max-width: 100%; min-height: 38px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); }
+.field-chip label { display: flex; align-items: center; gap: 6px; min-width: 0; padding-left: 8px; }
+.field-chip label span { font-size: 13px; }
+.field-chip input { width: 128px; min-width: 60px; padding: 4px 5px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--panel); color: var(--text); font-size: 14px; }
+.field-remove { align-self: stretch; width: 32px; flex: none; border: 0; border-radius: 0 6px 6px 0; background: transparent; color: var(--text); font-size: 19px; }
+.field-remove:hover { background: var(--primary-soft); }
 .table-wrap { width: 100%; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 12px; }
 th, td { padding: 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; vertical-align: middle; }
