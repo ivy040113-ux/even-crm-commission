@@ -1,7 +1,9 @@
-export const KIT_POLICY = "starter-kit-scope-v3";
+export const KIT_POLICY = "starter-kit-scope-v4";
 
 const brochure = {skus: ["30510131", "30510134"], quantity: 1};
 const brochureLabel = brochure.skus.join(" / ");
+const displays = ["30510088", "30510054"];
+const accessories = new Set([...displays, "B210K1OXXX", brochureLabel]);
 const common = {
   S200M1XNAH: 1, S200M1XNAZ: 1, S200M1XNBH: 1, S200M1XNBL: 1,
   S200P1XXAH: 1, S200P1XXAZ: 1, S200P1XXBH: 1, S200P1XXBL: 1,
@@ -11,43 +13,52 @@ const templates = {
   "4+6": {...common, "99990006": 6, "99990003": 0},
   "4+11+1": {...common, "99990006": 11, "99990003": 1},
 };
+const templateSkus = new Set([...Object.keys(templates["4+6"]), ...brochure.skus]);
 
 export function starterKitTemplates() {
   return structuredClone({policy: KIT_POLICY, brochure, templates});
 }
 
-function skuQuantities(lines) {
-  const quantities = new Map();
-  for (const line of lines) quantities.set(line.sku, (quantities.get(line.sku) || 0) + (line.qty || 0));
-  return sku => quantities.get(sku) || 0;
-}
+export const isStarterKitSku = sku => templateSkus.has(sku);
 
 export function checkStarterKit(lines) {
-  const actual = skuQuantities(lines);
-  const reserved = actual("99990006"), gift = actual("99990003");
-  const brochureQty = brochure.skus.reduce((sum, sku) => sum + actual(sku), 0);
-  const displayCount = ["30510088", "30510054"].filter(sku => actual(sku) > 0).length;
-  if (!(reserved > 0 || gift > 0 || displayCount === 2 || (displayCount === 1 && brochureQty > 0))) {
-    return {code: "kit_scope_review", reason: "no_kit_signals"};
+  if (!lines.length || lines.some(line => !line.sku || !Number.isSafeInteger(line.qty) || line.qty < 0)) {
+    return {orderKind: null, check: null};
   }
 
-  const option = reserved === 11 || (reserved !== 6 && gift > 0) ? "4+11+1" : "4+6";
-  const differences = Object.entries(templates[option]).map(([sku, expected]) => ({sku, expected, actual: actual(sku)}))
-    .filter(row => row.expected !== row.actual);
-  if (brochureQty !== brochure.quantity) differences.push({sku: brochureLabel, expected: brochure.quantity, actual: brochureQty});
-  return {option, differences, code: differences.length ? "kit_review" : null};
+  const quantities = new Map();
+  const extras = new Map();
+  for (const {sku, qty, paidCore} of lines) {
+    quantities.set(sku, (quantities.get(sku) || 0) + qty);
+    if (!templateSkus.has(sku) && paidCore && qty) extras.set(sku, (extras.get(sku) || 0) + qty);
+  }
+  const actual = sku => quantities.get(sku) || 0;
+  const brochureQty = brochure.skus.reduce((sum, sku) => sum + actual(sku), 0);
+  const extraDifferences = [...extras].sort(([a], [b]) => a.localeCompare(b))
+    .map(([sku, qty]) => ({sku, expected: 0, actual: qty}));
+
+  const candidates = Object.entries(templates).map(([option, template]) => {
+    const differences = Object.entries(template).map(([sku, expected]) => ({sku, expected, actual: actual(sku)}))
+      .filter(row => row.expected !== row.actual);
+    if (brochureQty !== brochure.quantity) differences.push({sku: brochureLabel, expected: brochure.quantity, actual: brochureQty});
+    differences.push(...extraDifferences);
+    const distance = differences.reduce((sum, row) => sum + Math.abs(row.actual - row.expected), 0);
+    return {option, differences, distance};
+  });
+  const [closest] = candidates.sort((a, b) => a.distance - b.distance);
+  if (!closest.distance) return {orderKind: "first", check: {...closest, code: null}};
+
+  const displayCount = displays.filter(sku => actual(sku) > 0).length;
+  const kitSignals = actual("99990006") > 0 || actual("99990003") > 0
+    || displayCount === 2 || (displayCount === 1 && brochureQty > 0);
+  const accessoriesMissing = closest.differences.every(row => accessories.has(row.sku) && row.actual < row.expected);
+  if ((kitSignals && closest.distance <= 2) || accessoriesMissing) {
+    return {orderKind: null, check: {...closest, code: "kit_review"}};
+  }
+  return {orderKind: "reorder", check: null};
 }
 
-export function starterKitReviewApproved(check, review, lines) {
-  if (review?.decision !== "approved") return false;
-  if (review.kit_policy === KIT_POLICY) return review.kit_check === JSON.stringify(check);
-  if (review.kit_policy !== "starter-kit-scope-v2") return false;
-  if (check.code === "kit_scope_review") return review.kit_check === JSON.stringify(check);
-
-  // A prior approval remains applicable to the identical order quantities.
-  const actual = skuQuantities(lines);
-  const oldTemplate = {...templates[check.option], ...Object.fromEntries(brochure.skus.map(sku => [sku, 1]))};
-  const differences = Object.entries(oldTemplate).map(([sku, expected]) => ({sku, expected, actual: actual(sku)}))
-    .filter(row => row.expected !== row.actual);
-  return review.kit_check === JSON.stringify({option: check.option, differences, code: "kit_review"});
+export function starterKitReviewApproved(check, review) {
+  return review?.decision === "approved" && review.resolution === "non_kit" && review.kit_policy === KIT_POLICY
+    && review.kit_check === JSON.stringify(check);
 }

@@ -347,9 +347,9 @@ function kitReviewBox(row) {
   const check = row.data.kit_check;
   if (row.provisional || !check?.code || !row.issues.includes("首包配置待复核")) return "";
   return `<div class="review-box"><strong>首包配置复核</strong><div class="review-actions">
-    <label>结论<select id="kitResolution" class="input">${check.code === "kit_scope_review" ? '<option value="non_kit">确认无需套装校验</option>' : ""}<option value="special">批准按特殊首包计提</option></select></label>
+    <label>结论<select id="kitResolution" class="input"><option value="non_kit">确认按 Reorder 计提</option></select></label>
     <label>复核备注<input id="kitReviewNote" class="input" placeholder="必填，记录判断依据" /></label>
-    <button class="btn btn-mini btn-primary" data-action="review-kit" data-id="${esc(row.entry_id)}" data-order="${esc(row.order_id)}" data-code="${esc(check.code)}" data-review-action="resolve">批准并保存</button>
+    <button class="btn btn-mini btn-primary" data-action="review-kit" data-id="${esc(row.entry_id)}" data-order="${esc(row.order_id)}" data-code="${esc(check.code)}" data-review-action="resolve">确认并保存</button>
     <button class="btn btn-mini" data-action="review-kit" data-id="${esc(row.entry_id)}" data-order="${esc(row.order_id)}" data-code="${esc(check.code)}" data-review-action="ignore">复核不通过</button></div></div>`;
 }
 function openEntry(id) {

@@ -7,10 +7,6 @@ export function isValidCommissionOrder(order) {
   return !!order && !invalidOrderTypes.has(order.order_type);
 }
 
-export function orderKindFor(orderId, firstId) {
-  return orderId === firstId ? "first" : "reorder";
-}
-
 export function ruleAtOrderDate(staffRule, orderDate) {
   const versions = staffRule?.versions;
   if (!versions) return null;
@@ -34,7 +30,7 @@ export function isCommissionableLine(orderKind, sku, rule) {
 }
 
 export function calculateCommissionTerms({base, orderKind, rule}) {
-  const rate = rule?.[orderKind === "first" ? "starter_rate" : "reorder_rate"] ?? null;
+  const rate = orderKind ? rule?.[orderKind === "first" ? "starter_rate" : "reorder_rate"] ?? null : null;
   return {
     rate,
     productCommission: base === null || base === undefined || rate === null ? null : round(base * rate),

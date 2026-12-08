@@ -11,7 +11,7 @@ const pageSize = 100;
 const leaseMs = 120_000;
 const scheduledAge = 55 * 60_000;
 const lateShipmentAge = 24 * 60 * 60_000;
-const policyVersion = 6;
+const policyVersion = 7;
 export const defaultPeriod = () => relativeMonth(currentMonth(), -1);
 
 export async function refreshInfo(db, period) {

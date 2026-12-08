@@ -200,11 +200,11 @@ export async function reviewsForOrders(db, orderIds) {
 }
 
 export async function saveReview(db, actor, data) {
-  if (!data.order_id || !["kit_review", "kit_scope_review"].includes(data.code)
+  if (!data.order_id || data.code !== "kit_review"
     || !["resolve", "ignore"].includes(data.action) || !String(data.note || "").trim()) {
     throw new AppError("请选择复核结论并填写备注");
   }
-  if (data.action === "resolve" && !["special", "non_kit"].includes(data.resolution)) throw new AppError("请选择首包复核结论");
+  if (data.action === "resolve" && data.resolution !== "non_kit") throw new AppError("请选择首包复核结论");
   let kitCheck = data.kit_check;
   if (typeof kitCheck === "string") {
     try { kitCheck = JSON.parse(kitCheck); } catch { throw new AppError("首包校验数据格式不正确"); }

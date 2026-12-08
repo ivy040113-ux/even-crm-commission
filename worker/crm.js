@@ -8,7 +8,7 @@ export const invoiceInfoObject = "commercial_invoice";
 
 export const fields = {
   order: ["_id","_updatedAt","name","customer","order_type","created_time"],
-  order_details: ["_id","order","lineitem_sku","lineitem_title","lineitem_quantity","sales_consultant"],
+  order_details: ["_id","order","lineitem_sku","lineitem_title","lineitem_quantity","lineitem_price_fcy","lineitem_price_usd","sales_consultant"],
   sales_staff: ["_id","sales_agent","status"],
   customer: ["_id","client_name","sales_consultant"],
   [invoiceInfoObject]: ["_id","_createdAt","invoice_date","ci_no","customer","order","type","currency","status","subtotal_amount"],

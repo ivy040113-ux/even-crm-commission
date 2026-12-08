@@ -1,7 +1,7 @@
 import { chinaDate, condition, dateMs, invoiceInfoObject, monthFilter, number, reference, references } from "./crm.js";
-import { calculateCommissionTerms, isCommissionableLine, isPrismProduct, isValidCommissionOrder, orderKindFor, ruleAtOrderDate } from "./commission-engine.js";
+import { calculateCommissionTerms, isCommissionableLine, isPrismProduct, isValidCommissionOrder, ruleAtOrderDate } from "./commission-engine.js";
 import { sourceEntry } from "./fx.js";
-import { checkStarterKit, KIT_POLICY, starterKitReviewApproved } from "./starter-kit.js";
+import { checkStarterKit, isStarterKitSku, KIT_POLICY, starterKitReviewApproved } from "./starter-kit.js";
 import { classify, orderRuleSnapshots, reviewsForOrders, round, rules, saveOrderRuleSnapshots } from "./rules.js";
 import { ciEntriesForOrders } from "./ledger.js";
 
@@ -76,6 +76,24 @@ function invoiceAttribution(ci, order, stores, existing, shipment, originals) {
   return {storeId, store, attribution: staffId ? "order_lines" : "order_customer", staffId, conflict: false};
 }
 
+function orderStoreId(order) {
+  const stores = ids(references(order?.customer));
+  return stores.length === 1 ? stores[0] : null;
+}
+
+function orderLinePrice(line) {
+  return number(line?.lineitem_price_fcy) ?? number(line?.lineitem_price_usd);
+}
+
+function orderKit(lines, rule) {
+  const products = lines.filter(line => !isPrismProduct(skuOf(line), line.lineitem_title));
+  return checkStarterKit(products.map(line => {
+    const sku = skuOf(line), product = classify(sku, rule);
+    return {sku, qty: number(line.lineitem_quantity),
+      paidCore: product?.kit_role === "main" && orderLinePrice(line) !== 0};
+  }));
+}
+
 function shipmentLines(ci, orderId, items, originals, shipments, rule, orderKind) {
   const rows = items.map(item => {
     const original = originals.get(reference(item.order_detail));
@@ -85,14 +103,16 @@ function shipmentLines(ci, orderId, items, originals, shipments, rule, orderKind
     const shipped = number(fulfillment?.fulfilled_quantity);
     const sku = skuOf(original), product = classify(sku, rule);
     const prism = isPrismProduct(sku, original?.lineitem_title);
-    const included = !prism && isCommissionableLine(orderKind, sku, product);
+    const extraGift = orderKind === "first" && !isStarterKitSku(sku) && orderLinePrice(original) === 0 && number(item.amount) === 0;
+    const included = !prism && !extraGift && isCommissionableLine(orderKind, sku, product);
     return {
       ci_item_id: reference(item._id), order_line_id: reference(item.order_detail), fulfillment_line_id: reference(item.fulfillment_line),
       sku, title: original?.lineitem_title, qty: number(item.quantity), order_qty: number(original?.lineitem_quantity), amount: number(item.amount),
       price: number(item.unit_price), discount: number(item.discount), shipped_at: dateMs(fulfillment?.fulfilled_at),
       included, prism, reason: prism ? "Prism 不计佣" : included ? (orderKind === "first" ? "首包计佣商品" : "Reorder 商品净额")
         : !sku || (orderKind === "first" && !product) ? "SKU 待核对" : "该商品不计佣",
-      linked: !!original && reference(original.order) === orderId, known: !!product,
+      linked: !!original && reference(original.order) === orderId,
+      known: !!product || extraGift,
       shipmentConflict: !!(owner && owner !== reference(ci._id))
         || !!(shippedOrder && shippedOrder !== orderId)
         || !!(shippedOrderLine && shippedOrderLine !== reference(item.order_detail))
@@ -142,29 +162,48 @@ export async function calculateAccruals(crm, db, input) {
   });
   if (!scoped.length) return [];
   const scopedOrderIds = ids(scoped.map(ci => reference(orderFor(ci)?._id)));
-  const customers = ids(scopedOrderIds.map(id => sourceOrders.get(id)).filter(isValidCommissionOrder).map(row => reference(row.customer)));
-  const [history, primaryItems, orderLines, reviews, snapshots, orderStores] = await Promise.all([
-    crm.related("order", "customer", customers, {select: ["_id", "customer", "order_type", "created_time"]}),
+  const customers = ids(scopedOrderIds.map(id => orderStoreId(sourceOrders.get(id))));
+  const [primaryItems, primaryLines, orderStores] = await Promise.all([
     crm.related("commercial_invoice_item", "commercial_invoice", scoped.map(ci => reference(ci._id))),
-    crm.related("order_details", "order", scopedOrderIds), reviewsForOrders(db, scopedOrderIds), orderRuleSnapshots(db, scopedOrderIds),
+    crm.related("order_details", "order", scopedOrderIds),
     crm.related("customer", "_id", customers.filter(id => !customerRows.has(id)), {lookup: false}),
   ]);
   for (const row of orderStores) customerRows.set(reference(row._id), row);
-  const firstByCustomer = new Map();
-  for (const order of history.filter(row => isValidCommissionOrder(row) && dateMs(row.created_time)).sort((a, b) =>
-    dateMs(a.created_time) - dateMs(b.created_time) || reference(a._id).localeCompare(reference(b._id), "en", {numeric: true}))) {
-    const customerId = reference(order.customer);
-    if (!firstByCustomer.has(customerId)) firstByCustomer.set(customerId, reference(order._id));
+  const kits = new Map();
+  const primaryByOrder = groupByReference(primaryLines, "order");
+  for (const id of scopedOrderIds) kits.set(id, orderKit(primaryByOrder.get(id) || [], rule));
+
+  // Resolve the signing fee against all qualifying orders from the same CRM store,
+  // even when they are being calculated in separate months or assigned to different salespeople.
+  const signingStores = ids(scopedOrderIds.filter(id => kits.get(id).orderKind === "first")
+    .map(id => orderStoreId(sourceOrders.get(id))));
+  const signingStoreSet = new Set(signingStores);
+  const history = (await crm.related("order", "customer", signingStores))
+    .filter(order => signingStoreSet.has(orderStoreId(order)) && isValidCommissionOrder(order) && dateMs(order.created_time)
+      && !kits.has(reference(order._id)));
+  const historyIds = ids(history.map(order => reference(order._id)));
+  const historyLines = await crm.related("order_details", "order", historyIds);
+  const historicalLines = groupByReference(historyLines, "order");
+  const signingOrderIds = scopedOrderIds.filter(id => kits.get(id).orderKind === "first");
+  for (const order of history) {
+    const id = reference(order._id), kit = orderKit(historicalLines.get(id) || [], rule);
+    if (kit.orderKind !== "first") continue;
+    signingOrderIds.push(id);
+    sourceOrders.set(id, order);
+    kits.set(id, kit);
   }
-  const firstIds = scopedOrderIds.filter(id => {
-    const order = sourceOrders.get(id);
-    return firstByCustomer.get(reference(order?.customer)) === id;
-  });
+
   const scopedIds = new Set(scoped.map(ci => reference(ci._id)));
-  const [siblings, primaryShipments] = await Promise.all([
-    crm.related(invoiceInfoObject, "order", firstIds),
+  const [siblings, primaryShipments, reviews, snapshots, historicalEntries] = await Promise.all([
+    crm.related(invoiceInfoObject, "order", signingOrderIds),
     crm.related("order_fulfillment_line", "_id", ids(primaryItems.map(row => reference(row.fulfillment_line))), {lookup: false}),
+    reviewsForOrders(db, scopedOrderIds.filter(id => kits.get(id).check?.code)),
+    orderRuleSnapshots(db, ids([...scopedOrderIds, ...signingOrderIds])),
+    ciEntriesForOrders(db, signingOrderIds.filter(id => !scopedOrderIds.includes(id))),
   ]);
+  for (const row of historicalEntries.map(sourceEntry)) {
+    if (!row.issues.length && row.data.attribution === "ci_store") historical.set(row.ci_id, row);
+  }
   const extra = siblings.filter(ci => active(ci) && !scopedIds.has(reference(ci._id)));
   const [extraStores, extraItems] = await Promise.all([
     crm.related("customer", "_id", ids(extra.flatMap(ci => references(ci.customer))).filter(id => !customerRows.has(id)), {lookup: false}),
@@ -175,15 +214,18 @@ export async function calculateAccruals(crm, db, input) {
     ids(extraItems.map(row => reference(row.fulfillment_line))).filter(id => !fulfillments.has(id)), {lookup: false});
   for (const row of extraStores) customerRows.set(reference(row._id), row);
   for (const row of extraShipments) fulfillments.set(reference(row._id), row);
-  const allCIs = [...scoped, ...extra], originalLines = byId(orderLines);
-  const itemsByCI = groupByReference([...primaryItems, ...extraItems], "commercial_invoice"), linesByOrder = groupByReference(orderLines, "order");
+  const allCIs = [...scoped, ...extra], originalLines = byId([...primaryLines, ...historyLines]);
+  const itemsByCI = groupByReference([...primaryItems, ...extraItems], "commercial_invoice");
   const calculated = [];
   for (const ci of allCIs) {
-    const ciId = reference(ci._id), order = orderFor(ci), orderId = reference(order?._id) || reference(ci.order);
+    const ciId = reference(ci._id), order = sourceOrders.get(reference(ci.order)) || orderFor(ci);
+    const orderId = reference(order?._id) || reference(ci.order);
     const invoiceDate = dateMs(ci.invoice_date);
     if (!ciId || !invoiceDate) continue;
-    const orderDate = dateMs(order?.created_time), firstId = firstByCustomer.get(reference(order?.customer));
-    const orderKind = order && firstId ? orderKindFor(orderId, firstId) : null;
+    const orderDate = dateMs(order?.created_time), originalStoreId = orderStoreId(order);
+    const kit = kits.get(orderId), kitCheck = kit?.check || null;
+    const confirmedReorder = kitCheck?.code && starterKitReviewApproved(kitCheck, reviews.get(`${orderId}:${kitCheck.code}`));
+    const orderKind = confirmedReorder ? "reorder" : kit?.orderKind ?? null;
     const currency = String(ci.currency || "").trim().toUpperCase();
     const shipment = shipmentLines(ci, orderId, itemsByCI.get(ciId) || [], originalLines, fulfillments, rule, orderKind);
     if (shipment.prismOnly) continue;
@@ -193,23 +235,19 @@ export async function calculateAccruals(crm, db, input) {
     if (assigned && !staff) continue;
     const issues = [...shipment.issues];
     if (!order || !orderDate) issues.push("缺有效原订单或订单资料");
-    else if (!firstId) issues.push("首包归属待核对");
+    else if (!orderKind) issues.push(kitCheck?.code ? "首包配置待复核" : "原订单商品明细或数量待核对");
     if (!store) issues.push("CI 门店缺失或无法唯一关联");
-    if (conflict) issues.push("CI 门店与原订单门店不一致");
+    if (conflict || (orderKind === "first" && originalStoreId && storeId && originalStoreId !== storeId)) {
+      issues.push("CI 门店与原订单门店不一致");
+    }
+    if (orderKind === "first" && !originalStoreId) issues.push("首包缺少唯一的原订单门店");
     if (staffId === "unassigned") issues.push("CI 门店的销售归属缺失或不唯一");
     if (!/^[A-Z]{3}$/.test(currency)) issues.push("CI 缺订单原币");
-    let kitCheck = null;
-    if (orderKind === "first") {
-      const whole = (linesByOrder.get(orderId) || []).map(line => ({sku: skuOf(line), qty: number(line.lineitem_quantity)}));
-      kitCheck = checkStarterKit(whole);
-      const review = kitCheck?.code ? reviews.get(`${orderId}:${kitCheck.code}`) : null;
-      if (kitCheck?.code && !starterKitReviewApproved(kitCheck, review, whole)) issues.push("首包配置待复核");
-    }
     const historicalRule = snapshots.get(`${orderId}:${staffId}`);
     const selectedRule = historicalRule || ruleAtOrderDate(staff, orderDate);
     const base = !issues.length ? round(shipment.rows.filter(line => line.included).reduce((sum, line) => sum + line.amount, 0)) : null;
     const terms = calculateCommissionTerms({base, orderKind, rule: selectedRule});
-    if (staff && terms.rate === null) issues.push("原订单日期的费率版本待核对");
+    if (staff && orderKind && terms.rate === null) issues.push("原订单日期的费率版本待核对");
     const blocked = issues.length > 0;
     calculated.push({
       entry_id: `ci:${ciId}:${staffId}`, entry_kind: "ci", period: chinaDate(invoiceDate).slice(0, 7), occurred_at: invoiceDate, source_id: ciId,
@@ -220,23 +258,19 @@ export async function calculateAccruals(crm, db, input) {
       rule_version: selectedRule?.version_id || null, issues,
       commission_rule: blocked || historicalRule ? null : selectedRule,
       data: {attribution, invoice_date: invoiceDate, source_created_at: dateMs(ci._createdAt), store_name: existing?.data.store_name || store?.client_name || "", store_id: storeId,
-        shipped_at: shipment.shippedAt, kit_check: kitCheck, kit_policy: orderKind === "first" ? KIT_POLICY : null, signing_amount: selectedRule?.signing_fee || 0,
+        shipped_at: shipment.shippedAt, kit_check: kitCheck, kit_policy: kitCheck ? KIT_POLICY : null, signing_amount: selectedRule?.signing_fee || 0,
         lines: shipment.rows.map(({prism, linked, known, verifiedShipment, shipmentConflict, ...line}) => line)},
     });
   }
 
-  const eligible = calculated.filter(row => row.order_kind === "first" && !row.issues.length && row.data.lines.some(line => line.included))
+  const eligible = calculated.filter(row => row.order_kind === "first" && !row.issues.length
+    && row.data.signing_amount > 0 && row.data.lines.some(line => line.included))
     .sort((a, b) => a.data.shipped_at - b.data.shipped_at || a.occurred_at - b.occurred_at || a.ci_id.localeCompare(b.ci_id));
-  const priorSigningCI = new Map(priorEntries.filter(row => !row.issues.length && row.signing_fee > 0)
-    .map(row => [row.order_id, row.ci_id]));
-  const eligibleCIIds = new Set(eligible.map(row => row.ci_id));
-  const selected = new Set();
+  const signedStores = new Set();
   for (const row of eligible) {
-    if (selected.has(row.order_id)) continue;
-    const prior = priorSigningCI.get(row.order_id);
-    if (prior && eligibleCIIds.has(prior) && prior !== row.ci_id) continue;
+    if (signedStores.has(row.data.store_id)) continue;
     row.signing_fee = row.data.signing_amount;
-    selected.add(row.order_id);
+    signedStores.add(row.data.store_id);
   }
   const result = calculated.filter(row => scopedIds.has(row.ci_id));
   await saveOrderRuleSnapshots(db, result);

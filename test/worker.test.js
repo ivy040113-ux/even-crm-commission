@@ -575,33 +575,86 @@ test("发票缺门店或销售时按原订单补查，冲突和多选保留复�
   }
 });
 
-test("两种首包套餐均允许英法折页任选一件，旧复核按相同订单数量保留", () => {
-  const config = starterKitTemplates();
-  assert.deepEqual(config.brochure, {skus: ["30510131", "30510134"], quantity: 1});
-  assert.equal(config.templates["4+6"]["99990006"], 6);
-  assert.equal(config.templates["4+6"]["99990003"], 0);
-  assert.equal(config.templates["4+11+1"]["99990006"], 11);
-  assert.equal(config.templates["4+11+1"]["99990003"], 1);
-  const [english, french] = config.brochure.skus;
-  for (const [option, template] of Object.entries(config.templates)) {
-    const base = Object.entries(template).map(([sku, qty]) => ({sku, qty}));
+test("首包套餐按全单 SKU 数量匹配，汇总差额决定是否复核", () => {
+  const {brochure, templates} = starterKitTemplates();
+  const [english, french] = brochure.skus;
+  for (const [option, template] of Object.entries(templates)) {
+    const base = Object.entries(template).filter(([, qty]) => qty).map(([sku, qty]) => ({sku, qty}));
     for (const sku of [english, french]) {
-      assert.deepEqual(checkStarterKit([...base, {sku, qty: 1}]), {option, differences: [], code: null});
+      const exact = [...base, {sku, qty: 1}, {sku: "B210M17XXX", qty: 5, paidCore: false}];
+      assert.deepEqual(checkStarterKit(exact), {orderKind: "first", check: {option, differences: [], distance: 0, code: null}});
     }
-    for (const extra of [[], [{sku: english, qty: 1}, {sku: french, qty: 1}], [{sku: english, qty: 2}]]) {
-      const check = checkStarterKit([...base, ...extra]);
-      assert.equal(check.code, "kit_review");
-      assert.deepEqual(check.differences, [{sku: `${english} / ${french}`, expected: 1, actual: extra.length ? 2 : 0}]);
-    }
-    const adjusted = base.map(line => line.sku === "B210K1OXXX" ? {...line, qty: 1} : line);
-    const lines = [...adjusted, {sku: english, qty: 1}];
-    const check = checkStarterKit(lines);
-    assert.deepEqual(check.differences, [{sku: "B210K1OXXX", expected: 2, actual: 1}]);
-    const review = {decision: "approved", kit_policy: "starter-kit-scope-v2",
-      kit_check: JSON.stringify({option, differences: [{sku: french, expected: 1, actual: 0}, ...check.differences], code: "kit_review"})};
-    assert.equal(starterKitReviewApproved(check, review, lines), true);
-    assert.equal(starterKitReviewApproved(check, review, [...adjusted, {sku: french, qty: 1}]), false);
+    const missingBrochure = checkStarterKit(base);
+    assert.equal(missingBrochure.orderKind, null);
+    assert.deepEqual(missingBrochure.check.differences, [{sku: `${english} / ${french}`, expected: 1, actual: 0}]);
+    const extra = qty => ({sku: "B210M17XXX", qty, paidCore: true});
+    const match = checkStarterKit([...base, extra(1)]);
+    assert.equal(match.check.distance, 2, "缺一件并多一件，差额合计为二");
+    assert.equal(checkStarterKit([...base, extra(2)]).orderKind, "reorder");
+    assert.equal(checkStarterKit([...base.filter(line => !["30510088", "30510054"].includes(line.sku))]).check.distance, 3,
+      "整套主品和备用框齐全，只缺配件时，仍待复核");
+    const review = {decision: "approved", resolution: "non_kit", kit_policy: KIT_POLICY, kit_check: JSON.stringify(match.check)};
+    assert.equal(starterKitReviewApproved(match.check, review), true);
+    assert.equal(starterKitReviewApproved(match.check, {...review, resolution: "special"}), false);
+    assert.equal(starterKitReviewApproved(missingBrochure.check, review), false);
   }
+  assert.deepEqual(checkStarterKit([{sku: "S200M1XNAH", qty: 1}]), {orderKind: "reorder", check: null});
+  assert.deepEqual(checkStarterKit([]), {orderKind: null, check: null});
+  assert.deepEqual(checkStarterKit([{sku: "S200M1XNAH", qty: null}]), {orderKind: null, check: null});
+});
+
+test("签约费跨月份和销售仍按门店只计提一次，后续相同配置仍为首包", async t => {
+  t.mock.method(Date, "now", () => ms(11, 25));
+  const example = fixture();
+  example.order.find(order => order._id === "reorder").created_time = ms(9, 1);
+  example.customer.find(store => store._id === "c1").sales_consultant = null;
+  example.sales_staff.push({_id: "s2", sales_agent: "后续销售", status: "active"});
+  example.order.push({_id: "repeat-kit", name: "SO-REPEAT", customer: ref("c1"), order_type: "option_regular", created_time: ms(11, 15)});
+  const originalKit = example.order_details.filter(line => line.order._id === "first" && line.lineitem_sku);
+  example.order_details.push(...originalKit.map(line => ({...line, _id: `second-${line._id}`, order: ref("repeat-kit"), sales_consultant: ref("s2")})));
+  example.commercial_invoice.find(row => row._id === "ci-first-1").invoice_date = ms(10, 31);
+  example.order_fulfillment_line.find(row => row._id === "ci-first-1-fulfillment-0").fulfilled_at = ms(10, 31);
+  const original = example.commercial_invoice_item.find(row => row._id === "ci-first-1-item-0");
+  example.commercial_invoice.push({_id: "ci-repeat-kit", ci_no: "CI-REPEAT", order: ref("repeat-kit"), customer: ref("c1"),
+    type: "order", status: "pending", currency: "USD", invoice_date: ms(11, 18), subtotal_amount: 100});
+  example.commercial_invoice_item.push({...original, _id: "repeat-item", commercial_invoice: ref("ci-repeat-kit"),
+    order_detail: ref(`second-${original.order_detail._id}`), fulfillment_line: ref("repeat-shipment")});
+  example.order_fulfillment_line.push({_id: "repeat-shipment", commercial_invoice: ref("ci-repeat-kit"), order: ref("repeat-kit"),
+    order_detail: ref(`second-${original.order_detail._id}`), status: "successful", fulfilled_quantity: 1, fulfilled_at: ms(11, 18)});
+
+  const env = {...accountEnvironment(), CRM_CLIENT_ID: "only-test-id", CRM_CLIENT_SECRET: "only-test-secret", CRM_NAMESPACE: "package_repeat_kit__c"};
+  t.mock.method(globalThis, "fetch", dummyFetch(example));
+  const session = await signIn(env, ownerEmail, ownerPassword);
+  const Cookie = session.headers.get("Set-Cookie").split(";")[0];
+  const api = async (path, body) => {
+    const response = await worker.fetch(new Request(origin + path, {method: body ? "POST" : "GET", headers: {Cookie, Origin: origin},
+      body: body ? JSON.stringify(body) : undefined}), env);
+    const data = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(data));
+    return data;
+  };
+  for (const staff_id of ["s1", "s2"]) {
+    await api("/api/finance/rules/staff", {staff_id, starter_rate: .12, reorder_rate: .08, signing_fee: 500, signing_fee_currency: "USD"});
+  }
+  async function finish(period) {
+    for (let pass = 0; pass < 5; pass++) {
+      const progress = await api("/api/finance/refresh", {period});
+      if (!progress.stale) return (await api(`/api/finance/accruals?period=${period}`)).items;
+    }
+    assert.fail(`月份未就绪 ${period}`);
+  }
+  const later = await finish("2026-11");
+  const repeat = later.find(row => row.ci_id === "ci-repeat-kit");
+  assert.equal(repeat.order_kind, "first");
+  assert.equal(repeat.staff_id, "s2");
+  assert.equal(repeat.rate, .12);
+  assert.equal(repeat.signing_fee, 0);
+  assert.equal(later.find(row => row.ci_id === "ci-first-2").signing_fee, 0);
+  assert.equal(later.find(row => row.ci_id === "ci-reorder").order_kind, "reorder");
+  const first = (await finish("2026-10")).find(row => row.ci_id === "ci-first-1");
+  assert.equal(first.order_kind, "first");
+  assert.equal(first.staff_id, "s1");
+  assert.equal(first.signing_fee, 500);
 });
 
 test("迁移清单完整，新增台账迁移可重复执行", () => {
